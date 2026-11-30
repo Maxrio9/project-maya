@@ -8078,6 +8078,79 @@ void moe_win_group(const MoeWin& w, cudaStream_t s, bool par) {
     launch_check("moe_win_group");
 }
 
+__global__ void moe_win_group_split_kernel(const MAYA_GRID_CONSTANT MoeWinSplit w) {
+    __shared__ unsigned long long pp[kWinEnt], fs[kWinEnt];
+    __shared__ unsigned long long gp_r[kWinEnt], gp_f[kWinEnt], fptr[kWinEnt];
+    __shared__ int cnt_r[kWinEnt], gof_r[kWinEnt], fill_r[kWinEnt + 1];
+    __shared__ int cnt_f[kWinEnt], gof_f[kWinEnt], fill_f[kWinEnt + 1];
+    const int ne = w.T * 8;
+    for (int e = threadIdx.x; e < ne; e += blockDim.x) {
+        const bool on = (e & 7) < w.k;
+        pp[e] = on ? w.plan_ptr[e] : 0ull;
+        fs[e] = on ? w.fetch_src[e] : 0ull;
+    }
+    __syncthreads();
+    if (threadIdx.x != 0) return;
+    int nf = 0;
+    for (int e = 0; e < ne; ++e) {
+        if (fs[e] != 0ull && pp[e] != 0ull) {
+            const unsigned long long p = pp[e];
+            int j = 0;
+            while (j < nf && fptr[j] != p) ++j;
+            if (j == nf) fptr[nf++] = p;
+        }
+    }
+    int ng_r = 0, ng_f = 0;
+    for (int e = 0; e < ne; ++e) {
+        gof_r[e] = -1;
+        gof_f[e] = -1;
+        const unsigned long long p = pp[e];
+        if (p == 0ull) continue;
+        bool is_fet = false;
+        for (int j = 0; j < nf; ++j)
+            if (fptr[j] == p) { is_fet = true; break; }
+        if (is_fet) {
+            int g = 0;
+            while (g < ng_f && gp_f[g] != p) ++g;
+            if (g == ng_f) { gp_f[ng_f] = p; cnt_f[ng_f++] = 0; }
+            ++cnt_f[g];
+            gof_f[e] = g;
+        } else {
+            int g = 0;
+            while (g < ng_r && gp_r[g] != p) ++g;
+            if (g == ng_r) { gp_r[ng_r] = p; cnt_r[ng_r++] = 0; }
+            ++cnt_r[g];
+            gof_r[e] = g;
+        }
+    }
+    fill_r[0] = 0;
+    for (int g = 0; g < ng_r; ++g) {
+        w.grp_ptr_res[g] = gp_r[g];
+        w.grp_start_res[g] = fill_r[g];
+        fill_r[g + 1] = fill_r[g] + cnt_r[g];
+    }
+    w.grp_start_res[ng_r] = fill_r[ng_r];
+    for (int e = 0; e < ne; ++e)
+        if (gof_r[e] >= 0) w.grp_ent_res[fill_r[gof_r[e]]++] = e;
+    *w.n_groups_res = ng_r;
+
+    fill_f[0] = 0;
+    for (int g = 0; g < ng_f; ++g) {
+        w.grp_ptr_fet[g] = gp_f[g];
+        w.grp_start_fet[g] = fill_f[g];
+        fill_f[g + 1] = fill_f[g] + cnt_f[g];
+    }
+    w.grp_start_fet[ng_f] = fill_f[ng_f];
+    for (int e = 0; e < ne; ++e)
+        if (gof_f[e] >= 0) w.grp_ent_fet[fill_f[gof_f[e]]++] = e;
+    *w.n_groups_fet = ng_f;
+}
+
+void moe_win_group_split(const MoeWinSplit& w, cudaStream_t s) {
+    moe_win_group_split_kernel<<<1, 32, 0, s>>>(w);
+    launch_check("moe_win_group_split");
+}
+
 namespace {
 __global__ void tab_update_kernel(unsigned long long* tab, const int* keys, const unsigned long long* vals, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;

@@ -472,6 +472,21 @@ bool moe_win_experts(int gu_type, int d_type, const MoeWin& w, cudaStream_t s, b
 /// other formats (EXL3: exl3::win_experts)
 /// par: a thread an entry instead of one thread for all (the same groups, order and members, value for value)
 void moe_win_group(const MoeWin& w, cudaStream_t s, bool par = false);
+/// Partition window MoE entries into already-resident VRAM groups vs currently-fetching (fetch_src != 0) groups.
+struct MoeWinSplit {
+    const unsigned long long* plan_ptr = nullptr;   // [T][8]
+    const unsigned long long* fetch_src = nullptr;  // [T][8]
+    unsigned long long* grp_ptr_res = nullptr;      // [T * 8]
+    int* grp_start_res = nullptr;                   // [T * 8 + 1]
+    int* grp_ent_res = nullptr;                     // [T * 8]
+    int* n_groups_res = nullptr;                    // [1]
+    unsigned long long* grp_ptr_fet = nullptr;      // [T * 8]
+    int* grp_start_fet = nullptr;                   // [T * 8 + 1]
+    int* grp_ent_fet = nullptr;                     // [T * 8]
+    int* n_groups_fet = nullptr;                    // [1]
+    int T = 0, k = 0;
+};
+void moe_win_group_split(const MoeWinSplit& w, cudaStream_t s);
 /// The CPU LANE's split: of f RAM-tier experts in a route, cpu_take(plan, f) go to the host (4 bits per f, f = 0..8).
 inline int cpu_take(unsigned long long plan, int f) { return (int) ((plan >> (4 * f)) & 15ull); }
 /// Waits (on the device) for the host's CPU-lane answer of the last route when it had CPU experts, then adds it to
