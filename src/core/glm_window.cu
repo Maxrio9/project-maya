@@ -713,8 +713,14 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
         const char* v = getenv("MAYA_GLM_WIN_ALLCPU");
         return v == nullptr || std::atoi(v) != 0;
     }();
+    static const int win_allcpu_max_t = [] {
+        const char* v = getenv("MAYA_GLM_WIN_ALLCPU_MAX_T");
+        return v != nullptr ? std::atoi(v) : 0;
+    }();
     unsigned long long win_plan = F->cpu_plan;
-    if (all_cpu_env && F->cpu_plan != 0ull && F->win_lane[0] != nullptr && F->win_lane[1] != nullptr) {
+    if (F->cpu_plan != 0ull &&
+        ((all_cpu_env && F->win_lane[0] != nullptr && F->win_lane[1] != nullptr) ||
+         (win_allcpu_max_t > 0 && T <= win_allcpu_max_t))) {
         win_plan = 0ull;
         for (int f = 1; f <= 8; ++f) win_plan |= (unsigned long long) f << (4 * f);
     }

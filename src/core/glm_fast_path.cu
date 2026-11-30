@@ -6819,8 +6819,12 @@ bool Glm5Model::fast_boundary(std::string& err) {
             const char* v = getenv("MAYA_GLM_WIN_ALLCPU");
             return v == nullptr || std::atoi(v) != 0;
         }();
-        if (!lane_all && win_all_cpu && dflash_on_ && F->cpu_plan != 0ull && F->win_lane[0] != nullptr &&
-            F->win_lane[1] != nullptr)
+        static const int win_allcpu_max_t_bg = [] {
+            const char* v = getenv("MAYA_GLM_WIN_ALLCPU_MAX_T");
+            return v != nullptr ? std::atoi(v) : 0;
+        }();
+        if (!lane_all && dflash_on_ && F->cpu_plan != 0ull &&
+            ((win_all_cpu && F->win_lane[0] != nullptr && F->win_lane[1] != nullptr) || win_allcpu_max_t_bg > 0))
             lane_all = true;
         // (the refill into FREE slots runs whatever the plan: a slot a prompt's lending gave back holds nothing - a
         // split whose cards send one of 7-8 RAM-tier experts over PCIe left ~13% of VRAM empty after a long prompt;
