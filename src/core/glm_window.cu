@@ -1065,6 +1065,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                 xa.grp_start = W.grp_start;
                 xa.grp_ent = W.grp_ent;
                 xa.n_groups = W.n_groups;
+                xa.max_groups = 0;
                 xa.do_experts = true;
                 xa.do_combine = false;
                 if (!x3::win_experts(xa, s)) {
@@ -1091,10 +1092,21 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                 cudaStreamWaitEvent(s, W.ev_fetched, 0);
                 if (prof_b) W.mark("moe_fetch_wait", s);
                 // Pass 2: fetched experts + combine all entries in exact plan order
+                static const bool global_route_on = [] {
+                    const char* v = getenv("MAYA_GLM_WIN_ROUTE_GLOBAL");
+                    return v != nullptr && std::atoi(v) != 0;
+                }();
+                static const int pcie_cap_env = [] {
+                    const char* v = getenv("MAYA_GLM_WIN_PCIE_CAP");
+                    return v != nullptr ? std::atoi(v) : 2;
+                }();
+                const bool global_route_now =
+                    route_fused && global_route_on && lane && win_plan != 0ull && keep > 0 && T > 1;
                 xa.grp_ptr = W.grp_ptr2;
                 xa.grp_start = W.grp_start2;
                 xa.grp_ent = W.grp_ent2;
                 xa.n_groups = W.n_groups2;
+                xa.max_groups = (global_route_now && pcie_cap_env > 0) ? pcie_cap_env : 0;
                 xa.do_experts = true;
                 xa.do_combine = true;
                 if (!x3::win_experts(xa, s)) {

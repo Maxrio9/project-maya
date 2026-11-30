@@ -166,6 +166,8 @@ __device__ __forceinline__ uint32_t fsh(uint32_t lo, uint32_t hi, int s) {
 __device__ __forceinline__ uint32_t fsh32(uint32_t lo, uint32_t hi, int s) {
 #if defined(MAYA_USE_HIP)
     return __builtin_amdgcn_alignbit(hi, lo, (uint32_t) s);
+#elif defined(__CUDA_ARCH__)
+    return __funnelshift_r(lo, hi, (unsigned) s);
 #else
     return fsh(lo, hi, s);
 #endif
@@ -474,7 +476,7 @@ __device__ __forceinline__ void load_tiles(const uint32_t* __restrict__ tile0, s
             //  exec mask around each load and no select after it)
             w[s][r] = __ldg(tile0 + (size_t) s * sstride + ((W % 32 == 0 || i < W) ? i : W - 1));
 #else
-            w[s][r] = (W % 32 == 0 || i < W) ? __ldg(tile0 + (size_t) s * sstride + i) : 0u;
+            w[s][r] = (W % 32 == 0 || i < W) ? __ldcs(tile0 + (size_t) s * sstride + i) : 0u;
 #endif
         }
 }
@@ -1099,7 +1101,7 @@ struct KWin {
     size_t out_stride;
     unsigned* cnt_gu;    // groups x n_ff / 128: the gate / up pairs
     size_t suh[3], svh[3], tr[3];
-    int k, n_embd, n_ff;
+    int T, k, n_embd, n_ff;
     float limit;
 #if defined(MAYA_USE_HIP)
     float* xp;           // (KMoe's)
@@ -2812,7 +2814,7 @@ template <int K2, int cb, class F> void win_tok(int T, F&& f) {
 }
 template <int K2, int cb> struct RunWin {
     static void run(const KWin& a, int groups, cudaStream_t s) {
-        win_tok<K2, cb>(groups / a.k, [&](auto tk) {
+        win_tok<K2, cb>(a.T, [&](auto tk) {
             win_gu_kernel<K2, cb, decltype(tk)::value>
                 <<<dim3((unsigned) (a.n_ff / kCols), (unsigned) groups, 2u * EXL3_XS(a.gS)), kThreads, 0, s>>>(a);
         });
@@ -2822,7 +2824,7 @@ template <int K2, int cb> struct RunWin {
 };
 template <int K2, int cb> struct RunWinDown {
     static void run(const KWin& a, int groups, cudaStream_t s) {
-        win_tok<K2, cb>(groups / a.k, [&](auto tk) {
+        win_tok<K2, cb>(a.T, [&](auto tk) {
             win_down_kernel<K2, cb, decltype(tk)::value>
                 <<<dim3((unsigned) (a.n_embd / kCols), (unsigned) groups, EXL3_XS((unsigned) a.dS)), kThreads, 0, s>>>(a);
         });
@@ -3383,7 +3385,7 @@ bool win_experts(const WinArgs& a, cudaStream_t s) {
     }
     Scratch* sc = scratch(s);
     if (sc == nullptr) return false;
-    const int groups = a.T * a.k;   // at most (the blocks past the real count return at once)
+    const int groups = (a.max_groups > 0 && a.max_groups < a.T * a.k) ? a.max_groups : a.T * a.k;
     if ((size_t) a.T * 8 * a.n_ff > kUFloats || kCntGU + (size_t) groups * (a.n_ff / kCols) > kCounters) {
         std::fprintf(stderr, "exl3 win_experts: %d tokens are more than the scratch takes\n", a.T);
         return false;
@@ -3412,6 +3414,7 @@ bool win_experts(const WinArgs& a, cudaStream_t s) {
         w.svh[r] = a.lay.svh[r];
         w.tr[r] = a.lay.trellis[r];
     }
+    w.T = a.T;
     w.k = a.k;
     w.n_embd = a.n_embd;
     w.n_ff = a.n_ff;

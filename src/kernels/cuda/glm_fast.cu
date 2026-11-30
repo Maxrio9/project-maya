@@ -5616,11 +5616,11 @@ __global__ void __launch_bounds__(256) moe_fetch_kernel(MoeDev d, int k, size_t 
 __global__ void __launch_bounds__(256) moe_fetch_win_kernel(const unsigned long long* fetch_src,
                                                             const unsigned long long* plan_ptr,
                                                             int n_ent, size_t n16) {
-    __shared__ unsigned long long s_src[64], s_dst[64];
+    __shared__ unsigned long long s_src[128], s_dst[128];
     __shared__ int s_nf;
     if (threadIdx.x == 0) {
         int nf = 0;
-        const int lim = n_ent < 64 ? n_ent : 64;
+        const int lim = n_ent < 128 ? n_ent : 128;
         for (int i = 0; i < lim; ++i) {
             const unsigned long long src = fetch_src[i];
             if (src != 0ull) {
@@ -5639,7 +5639,23 @@ __global__ void __launch_bounds__(256) moe_fetch_win_kernel(const unsigned long 
     for (int idx = 0; idx < nf; ++idx) {
         const uint4* s = (const uint4*) s_src[idx];
         uint4* t = (uint4*) s_dst[idx];
+#if !defined(MAYA_USE_HIP)
+        size_t j = start;
+        const size_t stride4 = stride * 4;
+        for (; j + stride * 3 < n16; j += stride4) {
+            const uint4 v0 = __ldcs(s + j);
+            const uint4 v1 = __ldcs(s + j + stride);
+            const uint4 v2 = __ldcs(s + j + stride * 2);
+            const uint4 v3 = __ldcs(s + j + stride * 3);
+            __stcs(t + j, v0);
+            __stcs(t + j + stride, v1);
+            __stcs(t + j + stride * 2, v2);
+            __stcs(t + j + stride * 3, v3);
+        }
+        for (; j < n16; j += stride) __stcs(t + j, __ldcs(s + j));
+#else
         for (size_t j = start; j < n16; j += stride) t[j] = s[j];
+#endif
     }
 }
 
