@@ -841,28 +841,72 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
         const bool overlap_fetch = fetch_overlap_env && batch_fetch && part == 0 && !multi && Ly.exl3 && x3_batch_early &&
                                    W.wh != nullptr && x3::several_ok() && !F->all_resident && !win_all_cpu_now &&
                                    W.fetch_s != nullptr && W.ev_routed != nullptr && W.ev_fetched != nullptr;
+        static const bool route_fused_env = [] {
+            const char* v = getenv("MAYA_GLM_WIN_ROUTE_FUSED");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        const bool route_fused = route_fused_env && batch_fetch && W.uid == nullptr && g.arch != GlmArch::GlmDsa &&
+                                 T > 1 && T <= 16 && !W.piped;
         if (part != 2) {
-        if (part == 0) cudaMemsetAsync(W.scr, 0, sizeof(unsigned int), s);
-        else cudaMemcpyAsync(scr, W.scr + 8 + gid, sizeof(unsigned int), cudaMemcpyDeviceToDevice, s);
+        if (!route_fused || part != 0) {
+            if (part == 0) cudaMemsetAsync(W.scr, 0, sizeof(unsigned int), s);
+            else cudaMemcpyAsync(scr, W.scr + 8 + gid, sizeof(unsigned int), cudaMemcpyDeviceToDevice, s);
+        }
         if (batch_fetch) {
             static bool said_fb = false;
             if (!said_fb) {
                 said_fb = true;
-                std::fprintf(stderr, "glm window: batched route-first + moe_fetch_win active (scr_dedup=%d, overlap=%d, fetch_sms=%d)\n",
-                             scr_dedup ? 1 : 0, overlap_fetch ? 1 : 0, fetch_sms_env);
+                std::fprintf(stderr, "glm window: batched route-first + moe_fetch_win active (scr_dedup=%d, overlap=%d, fetch_sms=%d, route_fused=%d)\n",
+                             scr_dedup ? 1 : 0, overlap_fetch ? 1 : 0, fetch_sms_env, route_fused ? 1 : 0);
             }
-            for (int t = t0; t < t0 + T; ++t) {
-                const gf::MoeDev mt = tok_dev(t);
-                gf::moe_route(W.rlog + (size_t) t * g.n_expert, Ly.router_bias, g.n_expert, g.n_exp_used, g.w_scale,
-                              g.norm_w != 0, il, W.x + (size_t) t * E, E, mt, W.sh_g + (size_t) t * FFs,
-                              W.sh_u + (size_t) t * FFs, g.swiglu_shexp, FFs, (uint8_t*) W.sh_hq + (size_t) t * W.sh_hq_s, s,
-                              nullptr, nullptr, 0, nullptr, ah_bias, 0, keep, lane ? win_plan : 0ull, promote_min, 0, 0, t,
-                              scr, t0 + T, 8, 0.0f, 0.0f, 0, true,
-                              g.arch == GlmArch::GlmDsa ? gf::kRouteNormHf : gf::kRouteNormClamp, scr_eid);
-                ++F->expected;
-                if (W.uid != nullptr)
-                    cudaMemcpyAsync(W.uid + ((size_t) (il - l0_) * kWinMax + t) * 8, mt.plan_id, 8 * sizeof(int),
-                                    cudaMemcpyDeviceToDevice, s);
+            if (route_fused) {
+                gf::MoeRouteWin rw;
+                rw.logits = W.rlog;
+                rw.bias = Ly.router_bias;
+                rw.n_expert = g.n_expert;
+                rw.k = g.n_exp_used;
+                rw.w_scale = g.w_scale;
+                rw.norm_w = g.norm_w != 0;
+                rw.layer = il;
+                rw.x = W.x;
+                rw.n_embd = E;
+                rw.md = md;
+                rw.mplan_ptr = W.mplan_ptr;
+                rw.mplan_w = W.mplan_w;
+                rw.mplan_id = W.mplan_id;
+                rw.mfetch = W.mfetch;
+                rw.mcpu_flag = W.mcpu_flag;
+                rw.cpu_seq_w = W.cpu_seq_w;
+                rw.sh_gate = W.sh_g;
+                rw.sh_up = W.sh_u;
+                rw.sh_limit = g.swiglu_shexp;
+                rw.n_ff_sh = FFs;
+                rw.sh_hq = W.sh_hq;
+                rw.sh_hq_stride = W.sh_hq_s;
+                rw.skip_from = keep;
+                rw.cpu_plan = lane ? win_plan : 0ull;
+                rw.promote_min = promote_min;
+                rw.scr_used = scr;
+                rw.scr_eid = scr_eid;
+                rw.reset_scr = (part == 0);
+                rw.t0 = t0;
+                rw.T = T;
+                gf::moe_route_win(rw, s);
+                F->expected += T;
+            } else {
+                for (int t = t0; t < t0 + T; ++t) {
+                    const gf::MoeDev mt = tok_dev(t);
+                    gf::moe_route(W.rlog + (size_t) t * g.n_expert, Ly.router_bias, g.n_expert, g.n_exp_used, g.w_scale,
+                                  g.norm_w != 0, il, W.x + (size_t) t * E, E, mt, W.sh_g + (size_t) t * FFs,
+                                  W.sh_u + (size_t) t * FFs, g.swiglu_shexp, FFs, (uint8_t*) W.sh_hq + (size_t) t * W.sh_hq_s, s,
+                                  nullptr, nullptr, 0, nullptr, ah_bias, 0, keep, lane ? win_plan : 0ull, promote_min, 0, 0, t,
+                                  scr, t0 + T, 8, 0.0f, 0.0f, 0, true,
+                                  g.arch == GlmArch::GlmDsa ? gf::kRouteNormHf : gf::kRouteNormClamp, scr_eid);
+                    ++F->expected;
+                    if (W.uid != nullptr)
+                        cudaMemcpyAsync(W.uid + ((size_t) (il - l0_) * kWinMax + t) * 8, mt.plan_id, 8 * sizeof(int),
+                                        cudaMemcpyDeviceToDevice, s);
+                }
             }
             if (!F->all_resident && !win_all_cpu_now) {
                 if (overlap_fetch) {
