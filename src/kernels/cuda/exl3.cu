@@ -2760,6 +2760,15 @@ template <int K2, int cb, class F> void win_tok(int T, F&& f) {
 #if defined(MAYA_USE_HIP)
     if (T <= 2) return f(std::integral_constant<int, 2>{});
     if (T <= 4) return f(std::integral_constant<int, 4>{});
+#else
+    static const bool wt = [] {
+        const char* v = std::getenv("MAYA_EXL3_WIN_TOK");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    if (wt) {
+        if (T <= 2) return f(std::integral_constant<int, 2>{});
+        if (T <= 4) return f(std::integral_constant<int, 4>{});
+    }
 #endif
     (void) T;
     f(std::integral_constant<int, kTok>{});

@@ -1139,7 +1139,11 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
     // layer; the routes reach the host in order A(l), B(l), A(l + 1), ..), and each token's arithmetic is the same.
     // MAYA_GLM_WIN_STAGGER=0: all the tokens a layer at a time; auto: window()'s measured choice (win_stagger_mode)
     static const bool batch_env = glmfast::off_by_default_on_amd("MAYA_GLM_WIN_BATCH");   // (fast_moe_window's)
-    const bool stagger = W.stagger_now && batch_env && T >= 2 && !W.per_token && W.mplan_ptr != nullptr;
+    static const int stag_min_t = [] {
+        const char* v = getenv("MAYA_GLM_WIN_STAGGER_MIN_T");
+        return v != nullptr ? std::max(2, std::atoi(v)) : 2;
+    }();
+    const bool stagger = W.stagger_now && batch_env && T >= stag_min_t && !W.per_token && W.mplan_ptr != nullptr;
     if (stagger) {
         const int ka = (T + 1) / 2, kb = T - ka;
         if (!pre(l0_, 0, ka, 1, 0) || !pre(l0_, ka, kb, 1, 1)) return false;
