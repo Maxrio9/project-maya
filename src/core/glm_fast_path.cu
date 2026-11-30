@@ -3611,11 +3611,7 @@ void Glm5Model::win_cpu_merged(int il, int nb, const gf::MoeRequest* const* rq, 
         const float* dn[8];
         for (int i = 0; i < ne[j]; ++i)
             dn[i] = Ly.exl3 ? x3_rows(ent[j][i]).dn() : C.dn.data() + (size_t) ent[j][i] * n_embd;
-        for (int r = 0; r < n_embd; ++r) {
-            float m = 0.0f;
-            for (int i = 0; i < ne[j]; ++i) m += w[j][i] * dn[i][r];
-            out[r] = m;
-        }
+        maya::kernels::cpu::exl3_cpu_combine_weighted(n_embd, ne[j], w[j], dn, out);
     }
     std::atomic_thread_fence(std::memory_order_release);
     for (int j = 0; j < nb; ++j) ans[j]->seq = seq[j];
@@ -4239,6 +4235,37 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
         if (n_parts_ == 1 && pin_cpus.empty() && pool_n == threads && !dflash_on_ && pin_env != nullptr &&
             pin_env[0] != '\0' && std::atoi(pin_env) != 0)
             lpin = lane_pin_cpus(threads, gpu_numa_node(dev_));
+#ifdef __linux__
+        static const bool pin_1s_env = [] {
+            const char* v = getenv("MAYA_GLM_CPU_PIN_1S");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        if (pin_1s_env && n_parts_ == 1 && pin_cpus.empty() && pool_n == threads && lpin.spread.empty()) {
+            const auto groups = cpu_groups();
+            if (groups.size() == 1 && (int) groups[0].second.size() >= threads) {
+                std::vector<int> first, rest;
+                std::vector<std::pair<int, int>> seen;
+                for (int c : groups[0].second) {
+                    const auto k = cpu_core(c);
+                    if (std::find(seen.begin(), seen.end(), k) == seen.end()) {
+                        seen.push_back(k);
+                        first.push_back(c);
+                    } else {
+                        rest.push_back(c);
+                    }
+                }
+                std::vector<int> ordered = first;
+                ordered.insert(ordered.end(), rest.begin(), rest.end());
+                if ((int) ordered.size() >= threads) {
+                    F->cpu_pool->pin(ordered, true);
+                    F->cpu_pin = {ordered[(size_t) (threads - 1)]};
+                    std::fprintf(stderr, "glm fast: CUDA%d CPU lane 1-socket 1-to-1 pinned (%d threads: %zu physical + %d SMT)\n",
+                                 dev_, threads, std::min<size_t>((size_t) threads, first.size()),
+                                 std::max(0, threads - (int) first.size()));
+                }
+            }
+        }
+#endif
     }
     // the one-pool lane's fixed placement (lane_pin_cpus): spread, or what the shared pool already took
     // (decided: by this PC's saved line or its timing - the shared pool's other parts follow)

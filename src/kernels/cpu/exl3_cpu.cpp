@@ -1736,4 +1736,43 @@ void exl3_cpu_band(const Exl3Part& m, const float* xh, float xsum, int c0, float
     exl3_cpu_band_out(m, acc, xsum, c0, y);
 }
 
+#if defined(EXL3_X86)
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((target("avx512f,avx512bw"), optimize("fp-contract=off")))
+#else
+__attribute__((target("avx512f,avx512bw")))
+#endif
+static void combine_weighted_avx512(int n_embd, int ne, const float* w, const float* const* dn, float* out) {
+    int r = 0;
+    for (; r + 15 < n_embd; r += 16) {
+        __m512 m = _mm512_setzero_ps();
+        for (int i = 0; i < ne; ++i) {
+            const __m512 wv = _mm512_set1_ps(w[i]);
+            const __m512 dnv = _mm512_loadu_ps(dn[i] + r);
+            m = _mm512_add_ps(m, _mm512_mul_ps(wv, dnv));
+        }
+        _mm512_storeu_ps(out + r, m);
+    }
+    for (; r < n_embd; ++r) {
+        float m = 0.0f;
+        for (int i = 0; i < ne; ++i) m += w[i] * dn[i][r];
+        out[r] = m;
+    }
+}
+#endif
+
+void exl3_cpu_combine_weighted(int n_embd, int ne, const float* w, const float* const* dn, float* out) {
+#if defined(EXL3_X86)
+    if (exl3_cpu_tier() >= 2) {
+        combine_weighted_avx512(n_embd, ne, w, dn, out);
+        return;
+    }
+#endif
+    for (int r = 0; r < n_embd; ++r) {
+        float m = 0.0f;
+        for (int i = 0; i < ne; ++i) m += w[i] * dn[i][r];
+        out[r] = m;
+    }
+}
+
 }  // namespace maya::kernels::cpu

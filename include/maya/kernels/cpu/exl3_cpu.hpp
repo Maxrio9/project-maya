@@ -86,5 +86,7 @@ void exl3_cpu_set_w16(bool on);
 bool exl3_cpu_w16();
 /// ... and, with the parts' acc summed over every slice, the outputs (the codebook's affine form, H, svh).
 void exl3_cpu_band_out(const Exl3Part& m, const float* acc, float xsum, int c0, float* y);
+/// Weighted sum over `ne` expert output vectors (`out[r] = sum_{i < ne} w[i] * dn[i][r]`) in exact `i` order.
+void exl3_cpu_combine_weighted(int n_embd, int ne, const float* w, const float* const* dn, float* out);
 
 }  // namespace maya::kernels::cpu
