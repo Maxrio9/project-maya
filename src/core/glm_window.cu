@@ -797,8 +797,9 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                           scr, t0 + T, 8, 0.0f, 0.0f, 0, true,
                           g.arch == GlmArch::GlmDsa ? gf::kRouteNormHf : gf::kRouteNormClamp);   // glm-dsa L1-4 (B5.1)
             ++F->expected;
-            // (every expert in VRAM: the wait and the fetch are no-ops - fast_moe's all_resident, 2 launches a token)
-            if (!F->all_resident) {
+            // (every expert in VRAM, or every RAM-tier expert routed to CPU with no disk tier: wait and fetch are no-ops)
+            const bool win_all_cpu_now = lane && (win_plan == 0x876543210ull);
+            if (!F->all_resident && !(F->ram_resident && win_all_cpu_now)) {
                 gf::moe_wait(mt, E, s);
                 gf::moe_fetch(mt, g.n_exp_used, Ly.blob, s);
             }

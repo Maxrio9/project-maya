@@ -722,6 +722,14 @@ struct GlmDflash::Impl {
 
 GlmDflash::GlmDflash() : d_(new Impl) {}
 
+static bool dflash_gpu_stage() {
+    static const bool on = [] {
+        const char* v = getenv("MAYA_GLM_DFLASH_GPU_STAGE");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 GlmDflash::~GlmDflash() {
     if (!d_) return;
     int cur = 0;
@@ -732,7 +740,7 @@ GlmDflash::~GlmDflash() {
     if (d_->Kr) cudaFree(d_->Kr);
     if (d_->Vr) cudaFree(d_->Vr);
     if (d_->kv_pos) cudaFree(d_->kv_pos);
-    if (d_->stage) cudaFreeHost(d_->stage);
+    if (d_->stage) { if (dflash_gpu_stage()) cudaFree(d_->stage); else cudaFreeHost(d_->stage); }
     if (d_->tok_h) cudaFreeHost(d_->tok_h);
     if (d_->conf_h) cudaFreeHost(d_->conf_h);
     if (d_->emb_h) cudaFreeHost(d_->emb_h);
@@ -1035,7 +1043,10 @@ bool GlmDflash::load(const std::string& path, int dev, std::string& err) {
         err = "glm dflash: the buffers overflowed their estimate";
         return false;
     }
-    if (!ck(cudaHostAlloc((void**) &m.stage, (size_t) m.ring * KE * f4, cudaHostAllocPortable), "the staging", err) ||
+    const cudaError_t st_e = dflash_gpu_stage()
+        ? cudaMalloc((void**) &m.stage, (size_t) m.ring * KE * f4)
+        : cudaHostAlloc((void**) &m.stage, (size_t) m.ring * KE * f4, cudaHostAllocPortable);
+    if (!ck(st_e, "the staging", err) ||
         !ck(cudaHostAlloc((void**) &m.tok_h, (size_t) B * sizeof(int), cudaHostAllocPortable), "pinned", err) ||
         !ck(cudaHostAlloc((void**) &m.conf_h, (size_t) B * f4, cudaHostAllocPortable), "pinned", err) ||
         !ck(cudaHostAlloc((void**) &m.emb_h, (size_t) B * m.E * f4, cudaHostAllocPortable), "pinned", err))
@@ -1189,7 +1200,7 @@ bool GlmDflash::inject(int64_t lo, int64_t hi, cudaStream_t s, std::string& err)
             const size_t sl = (size_t) ((p0 + i) % m.ring);
             const int len = (int) std::min<int64_t>(n - i, (int64_t) m.ring - (int64_t) sl);
             if (!ck(cudaMemcpyAsync(m.feat + (size_t) i * KE, m.stage + sl * KE, (size_t) len * KE * sizeof(float),
-                                    cudaMemcpyHostToDevice, s),
+                                    dflash_gpu_stage() ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice, s),
                     "staging upload", err))
                 return false;
             i += len;
@@ -1705,7 +1716,7 @@ void Glm5Model::dflash_capture(int il, const float* R, int n, int64_t p0, float*
             const int len = (int) std::min<int64_t>(m - i, (int64_t) ring - p % ring);
             cudaMemcpy2DAsync(cap_d_->stage_row(p, k), (size_t) cap_d_->stage_pitch(), scratch + (size_t) i * E,
                               (size_t) E * sizeof(float), (size_t) E * sizeof(float), (size_t) len,
-                              cudaMemcpyDeviceToHost, s);
+                              dflash_gpu_stage() ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost, s);
             for (int j = 0; j < len; ++j) cap_d_->staged(p + j, k);
             i += len;
         }
