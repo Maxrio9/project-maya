@@ -438,7 +438,8 @@ void moe_route(const float* logits, const float* bias, int n_expert, int k, floa
                const float* const* ahead_bias = nullptr, int n_ahead = 0, int skip_from = 8,
                unsigned long long cpu_plan = 0, int promote_min = 0, int pf_rank = 0, int near_n = 0, int win = 0,
                unsigned int* scr_used = nullptr, int win_n = 0, int disk_skip_from = 8, float disk_skip_w = 0.0f,
-               float miss_skip_w = 0.0f, int win_rows = 0, bool resident_ok = true, int norm_mode = kRouteNormClamp);
+               float miss_skip_w = 0.0f, int win_rows = 0, bool resident_ok = true, int norm_mode = kRouteNormClamp,
+               int* scr_eid = nullptr);
 /// A verify window's MoE layer with each distinct expert computed ONCE: the T tokens were routed one after another into
 /// their own plan arrays (moe_route with win = t and a scr_used word, so no two of them land in one scratch slot - the
 /// word's bit 31 says one did), then moe_win_experts groups the entries by expert slot, reads each expert's gate/up and
@@ -488,6 +489,9 @@ void moe_pf_wait(const unsigned int* need, const unsigned int* flag, cudaStream_
 void moe_wait(const MoeDev& d, int n_embd, cudaStream_t s);
 /// Copies every planned expert with a fetch source from the RAM tier (host-mapped) into its VRAM slot.
 void moe_fetch(const MoeDev& d, int k, size_t blob_bytes, cudaStream_t s);
+/// Batched window PCIe fetch: copies every non-zero fetch_src[i] -> plan_ptr[i] (0 <= i < n_ent) in one launch.
+void moe_fetch_win(const unsigned long long* fetch_src, const unsigned long long* plan_ptr, int n_ent,
+                   size_t blob_bytes, cudaStream_t s, int max_blocks = 0);
 /// moe_wait then moe_fetch as ONE launch (the same effects; MAYA_GLM_SKIP_EMPTY's batched rows): a route with no
 /// disk miss and nothing to fetch costs one near-empty launch instead of two.
 void moe_wait_fetch(const MoeDev& d, int n_embd, int k, size_t blob_bytes, cudaStream_t s);

@@ -4156,6 +4156,7 @@ struct RouteArgs {
                                 // (0: all); the top-1 always runs, the kept weights are renormalised when the model's are
     int norm_mode;              // glm-dsa B5.1: kRouteNormClamp (Maya, llama.cpp) or kRouteNormHf (glm-dsa, + 1e-20)
     unsigned long long rand_seed = 0;   // glm-dsa B15.7: MAYA_GLM_RANDOM_ROUTING's seed (0: the router's own ids)
+    int* scr_eid = nullptr;             // optional [16]: expert id in each active scratch slot for window dedup
 };
 
 // kExt: the glm-dsa additions to the route - the HF weight normalisation (norm_mode, B5.1) and the bench mode's random
@@ -4298,7 +4299,21 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
     if (tid < a.k && tid < 8) {
         const int e = s_ids[tid];
         const size_t key = (size_t) a.layer * E + (size_t) (e >= 0 && e < E ? e : 0);
-        s_tab[tid] = a.d.tab[key];
+        unsigned long long tab_p = a.d.tab[key];
+        if (tab_p == 0ull && a.scr_used != nullptr && a.scr_eid != nullptr) {
+            const unsigned int u = *a.scr_used;
+            const unsigned int own = (u >> 16) & 0xFFFFu;
+            const unsigned int active = own ? (u & own) : (u & 0xFFFFu);
+            if (active != 0u) {
+                for (int j = 0; j < 16; ++j) {
+                    if (((active >> j) & 1u) && a.scr_eid[j] == e) {
+                        tab_p = a.d.scratch[j];
+                        break;
+                    }
+                }
+            }
+        }
+        s_tab[tid] = tab_p;
         s_rtab[tid] = a.d.tab[(size_t) a.d.n_keys + key];
     }
     __syncthreads();
@@ -4510,6 +4525,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
                         while (j < 16 && ((u >> j) & 1u)) ++j;
                         if (j < 16) {
                             *a.scr_used = u | (1u << j);
+                            if (a.scr_eid != nullptr) a.scr_eid[j] = src != 0ull ? s_ids[i] : -1;
                             ptr = a.d.scratch[j];
                         } else {
                             a.scr_used[1] |= 0x80000000u;   // sticky for the window (word 0 resets each layer)
@@ -4869,6 +4885,36 @@ __global__ void __launch_bounds__(256) moe_fetch_kernel(MoeDev d, int k, size_t 
         uint4* t = (uint4*) d.plan_ptr[i];
         for (size_t j = blockIdx.x * (size_t) blockDim.x + threadIdx.x; j < n16; j += (size_t) gridDim.x * blockDim.x)
             t[j] = s[j];
+    }
+}
+
+__global__ void __launch_bounds__(256) moe_fetch_win_kernel(const unsigned long long* fetch_src,
+                                                            const unsigned long long* plan_ptr,
+                                                            int n_ent, size_t n16) {
+    __shared__ unsigned long long s_src[64], s_dst[64];
+    __shared__ int s_nf;
+    if (threadIdx.x == 0) {
+        int nf = 0;
+        const int lim = n_ent < 64 ? n_ent : 64;
+        for (int i = 0; i < lim; ++i) {
+            const unsigned long long src = fetch_src[i];
+            if (src != 0ull) {
+                s_src[nf] = src;
+                s_dst[nf] = plan_ptr[i];
+                ++nf;
+            }
+        }
+        s_nf = nf;
+    }
+    __syncthreads();
+    const int nf = s_nf;
+    if (nf == 0) return;
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    const size_t start = blockIdx.x * (size_t) blockDim.x + threadIdx.x;
+    for (int idx = 0; idx < nf; ++idx) {
+        const uint4* s = (const uint4*) s_src[idx];
+        uint4* t = (uint4*) s_dst[idx];
+        for (size_t j = start; j < n16; j += stride) t[j] = s[j];
     }
 }
 
@@ -7266,7 +7312,7 @@ void moe_route(const float* logits, const float* bias, int n_expert, int k, floa
                int max_prefetch, const float* ahead_logits, const float* const* ahead_bias, int n_ahead,
                int skip_from, unsigned long long cpu_plan, int promote_min, int pf_rank, int near_n, int win,
                unsigned int* scr_used, int win_n, int disk_skip_from, float disk_skip_w, float miss_skip_w,
-               int win_rows, bool resident_ok, int norm_mode) {
+               int win_rows, bool resident_ok, int norm_mode, int* scr_eid) {
     if (const char* why = moe_limits_error(n_embd, k, n_expert)) {   // glm-dsa: fail closed, never past x[kMaxEmbd]
         std::fprintf(stderr, "glm_fast moe_route: n_embd %d, k %d, n_expert %d refused: %s\n", n_embd, k, n_expert, why);
         g_launch_errors.fetch_add(1, std::memory_order_relaxed);
@@ -7289,7 +7335,8 @@ void moe_route(const float* logits, const float* bias, int n_expert, int k, floa
     }();
     a.affinity = affinity;
     a.norm_mode = norm_mode;   // glm-dsa B5.1
-    a.rand_seed = glmd::random_routing_seed();   // glm-dsa B15.7 (0 unless MAYA_GLM_RANDOM_ROUTING=1)
+    a.rand_seed = glmd::random_routing_seed();
+    a.scr_eid = scr_eid;   // glm-dsa B15.7 (0 unless MAYA_GLM_RANDOM_ROUTING=1)
     // MAYA_GLM_RESIDENT_SKIP_W / MAYA_GLM_RESIDENT_TOPK (changes the answers; Turbo): read once; 0 = off
     static const float res_w = [] {
         const char* v = getenv("MAYA_GLM_RESIDENT_SKIP_W");
@@ -7432,6 +7479,21 @@ void moe_fetch(const MoeDev& d, int k, size_t blob_bytes, cudaStream_t s) {
     }
     moe_fetch_kernel<<<sms, 256, 0, s>>>(d, k, (blob_bytes + 15) / 16);
     launch_check("moe_fetch");
+}
+
+void moe_fetch_win(const unsigned long long* fetch_src, const unsigned long long* plan_ptr, int n_ent,
+                   size_t blob_bytes, cudaStream_t s, int max_blocks) {
+    if (blob_bytes == 0 || n_ent <= 0) return;
+    static int sms = 0;
+    if (sms == 0) {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        if (sms <= 0) sms = 80;
+    }
+    const int blocks = (max_blocks > 0 && max_blocks < sms) ? max_blocks : sms;
+    moe_fetch_win_kernel<<<blocks, 256, 0, s>>>(fetch_src, plan_ptr, n_ent, (blob_bytes + 15) / 16);
+    launch_check("moe_fetch_win");
 }
 
 void moe_wait_fetch(const MoeDev& d, int n_embd, int k, size_t blob_bytes, cudaStream_t s) {
