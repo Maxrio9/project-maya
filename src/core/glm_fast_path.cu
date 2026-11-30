@@ -1141,7 +1141,7 @@ bool Glm5Model::fast_setup(std::string& err) {
         at, (size_t) (2 * F->n_keys + NL * gf::kSpares) * sizeof(unsigned long long));
     F->md.tab = F->tab;
     F->md.n_keys = F->n_keys;
-    F->md.scratch = (unsigned long long*) fa_take_b(at, 8 * sizeof(unsigned long long));
+    F->md.scratch = (unsigned long long*) fa_take_b(at, 16 * sizeof(unsigned long long));
     F->md.fetch_src = (unsigned long long*) fa_take_b(at, 8 * sizeof(unsigned long long));
     for (int b2 = 0; b2 < 2; ++b2) {
         F->pf_buf[b2] = (unsigned long long*) fa_take_b(at, 16 * sizeof(unsigned long long));
@@ -1300,15 +1300,15 @@ bool Glm5Model::fast_setup(std::string& err) {
     if (n_moe > 0) {
         // the scratch slots: a fetched expert that found no spare lands here (8 = one per routed entry)
         const size_t sstride = (blob_max + 255u) & ~(size_t) 255u;
-        if (cudaMalloc(&F->scratch, 8 * sstride) != cudaSuccess) {
+        if (cudaMalloc(&F->scratch, 16 * sstride) != cudaSuccess) {
             err = "glm fast: the scratch slots did not allocate";
             return false;
         }
-        F->scratch_bytes = 8 * sstride;
+        F->scratch_bytes = 16 * sstride;
         glmd::graph_generation_bump("moe scratch slots");   // glm-dsa B15.6
         {
-            unsigned long long sp[8];
-            for (int i = 0; i < 8; ++i) sp[i] = (unsigned long long) (F->scratch + (size_t) i * sstride);
+            unsigned long long sp[16];
+            for (int i = 0; i < 16; ++i) sp[i] = (unsigned long long) (F->scratch + (size_t) i * sstride);
             cudaMemcpy(F->md.scratch, sp, sizeof sp, cudaMemcpyHostToDevice);
         }
         // MAYA_GLM_GROUP_EXPERTS (the batched rows' experts, each once for its group: glm_rows.cu): every row of a
@@ -7459,7 +7459,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
     // prefetch, lookahead and the DFlash capture launch directly; so does an engine whose capture once failed
     bool graphs = kda_graph_wanted() && !tp_on() && !F->kda_graph_broken && (F->win.pipe_t < 8) && !F->spec_gate &&
                   !F->prof_on && !dumps && F->max_pf == 0 && F->n_ahead == 0 &&
-                  getenv("GLM_DUMP_H") == nullptr && cap_d_ == nullptr && glmknob::get(glmknob::GraphsOff, 0) == 0;
+                  getenv("GLM_DUMP_H") == nullptr && glmknob::get(glmknob::GraphsOff, 0) == 0;
     // the route kernel's per-request arguments, in the graphs' key (fast_moe_route reads the same values)
     const int key_pm = glmknob::get(glmknob::PromoteMin, -1);
     const float key_mw = F->miss_w_req;
@@ -7636,7 +7636,8 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
             if (dumps) fast_dump(s, "ffn_out-" + std::to_string(il), F->ffn, g.n_embd);
             return true;
         };
-        if (graphs && !Ly.recr && dsa_ffn_graphs) {
+        const bool layer_cap = cap_d_ != nullptr && il < (int) cap_k_.size() && cap_k_[(size_t) il] >= 0;
+        if (graphs && !layer_cap && !Ly.recr && dsa_ffn_graphs) {
             bool replayed = false;
             float *const rc0 = Rc, *const ro0 = Ro;
             const glmfast::LayerGraphs::Key key{F->cpu_plan, Rc,     Ro,     F->all_resident, F->win.pipe_t, ablating(),
@@ -7652,7 +7653,8 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
         }
         return ffn_body();
         };
-        if (graphs && Ly.recr) {
+        const bool layer_cap_k = cap_d_ != nullptr && il < (int) cap_k_.size() && cap_k_[(size_t) il] >= 0;
+        if (graphs && !layer_cap_k && Ly.recr) {
             bool replayed = false;
             float *const rc0 = Rc, *const ro0 = Ro;
             const glmfast::LayerGraphs::Key key{F->cpu_plan, Rc,     Ro,     F->all_resident, F->win.pipe_t, ablating(),
