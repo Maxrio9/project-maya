@@ -2955,8 +2955,13 @@ void x3_jobs(glmfast::Workers& pool, int n, int E, int FF, const GP& gu_prep, co
     constexpr int kRuns = 16;
     const int GQ = E / kX3GuIn, DQ = FF / kX3DnIn, DB = E / 128, GB = FF / 128;
     const int T = std::max(1, pool.active());
-    const int CG = std::max(1, std::min({kRuns, GB, T / std::max(1, 2 * GQ * n)}));
-    const int CD = std::max(1, std::min({kRuns, DB, T / std::max(1, DQ * n)}));
+    static const int x3_oversub = [] {
+        const char* v = getenv("MAYA_GLM_X3_OVERSUB");
+        return v != nullptr ? std::clamp(std::atoi(v), 0, 4) : 0;
+    }();
+    const int cg_den = std::max(1, 2 * GQ * n), cd_den = std::max(1, DQ * n);
+    const int CG = std::max(1, std::min({kRuns, GB, x3_oversub > 0 ? (x3_oversub * T + cg_den - 1) / cg_den : T / cg_den}));
+    const int CD = std::max(1, std::min({kRuns, DB, x3_oversub > 0 ? (x3_oversub * T + cd_den - 1) / cd_den : T / cd_den}));
     // run c of C over B bands holds the bands [B c / C, B (c + 1) / C); band k is in run ((k + 1) C - 1) / B
     const auto run_of = [](int k, int C, int B) { return (int) (((int64_t) (k + 1) * C - 1) / B); };
     // the counters (a run's finished pieces) and flags (a piece's input prepared): the caller's, reused call to call
@@ -2979,7 +2984,10 @@ void x3_jobs(glmfast::Workers& pool, int n, int E, int FF, const GP& gu_prep, co
     const int a = n * 2 * GQ * CG, b = a + n * DQ * CD;
     pool.run(b + n * DB, [&](int job) {
         if (job < a) {
-            const int c = job % CG, q = job / CG % GQ, r = job / CG / GQ % 2, i = job / CG / GQ / 2;
+            const int c = x3_oversub > 0 ? (job / (2 * GQ) % CG) : (job % CG);
+            const int q = x3_oversub > 0 ? (job % GQ) : (job / CG % GQ);
+            const int r = x3_oversub > 0 ? ((job / GQ) % 2) : (job / CG / GQ % 2);
+            const int i = x3_oversub > 0 ? (job / (CG * 2 * GQ)) : (job / CG / GQ / 2);
             if (c == 0) {
                 gu_prep(i, r, q);
                 f_gu(i, r, q).store(1, std::memory_order_release);
@@ -2989,7 +2997,10 @@ void x3_jobs(glmfast::Workers& pool, int n, int E, int FF, const GP& gu_prep, co
             gu_rows(i, r, q, 128 * (GB * c / CG), 128 * (GB * (c + 1) / CG));
             c_gu(i, c).fetch_add(1, std::memory_order_release);
         } else if (job < b) {
-            const int c = (job - a) % CD, q = (job - a) / CD % DQ, i = (job - a) / CD / DQ;
+            const int j2 = job - a;
+            const int c = x3_oversub > 0 ? (j2 / DQ % CD) : (j2 % CD);
+            const int q = x3_oversub > 0 ? (j2 % DQ) : (j2 / CD % DQ);
+            const int i = j2 / CD / DQ;
             if (c == 0) {
                 // gate/up band q: the gate/up run holding its columns, gate and up, every piece
                 spin(c_gu(i, run_of(q, CG, GB)), 2 * GQ);
