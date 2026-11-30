@@ -686,26 +686,48 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
     const auto& Ly = F->L[(size_t) il];
     const int E = g.n_embd, FFs = g.n_ff_exp * g.n_shared;
     static const bool prof = getenv("MAYA_GLM_WIN_PROF") != nullptr;
+    gf::MvJob j[3];
+    const void* xq0 = (const uint8_t*) W.xq + (size_t) t0 * W.xq_s;
+    j[0] = {Ly.router, nullptr, W.x + (size_t) t0 * E, W.rlog + (size_t) t0 * g.n_expert, nullptr, 1.0f, gf::kTypeBF16, E,
+            g.n_expert};
+    if (g.arch == GlmArch::GlmDsa) {   // glm-dsa L1-4: the router the token path reads (F32 / BF16, router_type)
+        j[0].w = Ly.router_w;
+        j[0].type = Ly.router_type;
+    }
+    const float* x0 = W.x + (size_t) t0 * E;
+    j[1] = {Ly.sh_gate.q, xq0, x0, W.sh_g + (size_t) t0 * FFs, nullptr, 1.0f, Ly.sh_gate.type, E, FFs};
+    j[2] = {Ly.sh_up.q, xq0, x0, W.sh_u + (size_t) t0 * FFs, nullptr, 1.0f, Ly.sh_up.type, E, FFs};
+    const int64_t ys[3] = {g.n_expert, FFs, FFs};
+    for (int i = 0; i < 3; ++i) {
+        j[i].ncol = T;
+        j[i].xq_cstride = (int64_t) W.xq_s;
+        j[i].xf_cstride = E;
+        j[i].y_cstride = ys[i];
+    }
+    static const bool early_route_env = [] {
+        const char* v = getenv("MAYA_GLM_WIN_EARLY_ROUTE");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    static const bool batch_env_top = glmfast::off_by_default_on_amd("MAYA_GLM_WIN_BATCH");
+    static const bool fetch_overlap_top = [] {
+        const char* v = getenv("MAYA_GLM_WIN_FETCH_OVERLAP");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    static const bool route_fused_top = [] {
+        const char* v = getenv("MAYA_GLM_WIN_ROUTE_FUSED");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    static const bool x3_batch_top = [] {
+        const char* v = getenv("MAYA_GLM_WIN_X3");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    const bool early_route_now = early_route_env && part == 0 && batch_env_top && fetch_overlap_top &&
+                                 F->ram_resident && route_fused_top && !W.per_token && W.mplan_ptr != nullptr &&
+                                 W.uid == nullptr && g.arch != GlmArch::GlmDsa && T > 1 && T <= 16 && !W.piped &&
+                                 Ly.exl3 && x3_batch_top && W.wh != nullptr && maya::kernels::exl3::several_ok() && !F->all_resident &&
+                                 W.fetch_s != nullptr && W.ev_routed != nullptr && W.ev_fetched != nullptr;
     if (part != 2) {
-        gf::MvJob j[3];
-        const void* xq0 = (const uint8_t*) W.xq + (size_t) t0 * W.xq_s;
-        j[0] = {Ly.router, nullptr, W.x + (size_t) t0 * E, W.rlog + (size_t) t0 * g.n_expert, nullptr, 1.0f, gf::kTypeBF16, E,
-                g.n_expert};
-        if (g.arch == GlmArch::GlmDsa) {   // glm-dsa L1-4: the router the token path reads (F32 / BF16, router_type)
-            j[0].w = Ly.router_w;
-            j[0].type = Ly.router_type;
-        }
-        const float* x0 = W.x + (size_t) t0 * E;
-        j[1] = {Ly.sh_gate.q, xq0, x0, W.sh_g + (size_t) t0 * FFs, nullptr, 1.0f, Ly.sh_gate.type, E, FFs};
-        j[2] = {Ly.sh_up.q, xq0, x0, W.sh_u + (size_t) t0 * FFs, nullptr, 1.0f, Ly.sh_up.type, E, FFs};
-        const int64_t ys[3] = {g.n_expert, FFs, FFs};
-        for (int i = 0; i < 3; ++i) {
-            j[i].ncol = T;
-            j[i].xq_cstride = (int64_t) W.xq_s;
-            j[i].xf_cstride = E;
-            j[i].y_cstride = ys[i];
-        }
-        if (!gf::mv(j, 3, s)) { err = "glm window: router / shared expert"; return false; }
+        if (!gf::mv(j, early_route_now ? 1 : 3, s)) { err = "glm window: router / shared expert"; return false; }
         if (prof) W.mark("moe_mv", s);
     }
     gf::MoeDev md = F->md;
@@ -880,7 +902,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                 rw.sh_gate = W.sh_g;
                 rw.sh_up = W.sh_u;
                 rw.sh_limit = g.swiglu_shexp;
-                rw.n_ff_sh = FFs;
+                rw.n_ff_sh = early_route_now ? 0 : FFs;
                 rw.sh_hq = W.sh_hq;
                 rw.sh_hq_stride = W.sh_hq_s;
                 rw.skip_from = keep;
@@ -983,8 +1005,13 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
             if (prof_b) W.mark("moe_cpu_wait", s);
             return true;
         }
+        if (early_route_now && !overlap_fetch) {
+            if (!gf::mv(j + 1, 2, s)) { err = "glm window: shared expert gate/up"; return false; }
+            gf::swiglu_q8_rows(W.sh_g + (size_t) t0 * FFs, W.sh_u + (size_t) t0 * FFs, g.swiglu_shexp, FFs, T,
+                               (uint8_t*) W.sh_hq + (size_t) t0 * W.sh_hq_s, W.sh_hq_s, s);
+        }
         const float* sh_out = nullptr;
-        if (Ly.sh_down.q != nullptr) {
+        if ((!early_route_now || !overlap_fetch) && Ly.sh_down.q != nullptr) {
             gf::MvJob jd{Ly.sh_down.q, (const uint8_t*) W.sh_hq + (size_t) t0 * W.sh_hq_s, nullptr, W.sh_out + (size_t) t0 * E,
                          nullptr, 1.0f, Ly.sh_down.type, FFs, E};
             jd.ncol = T;
@@ -1045,6 +1072,22 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                     return false;
                 }
                 if (prof_b) W.mark("moe_res_exp", s);
+                if (early_route_now) {
+                    if (!gf::mv(j + 1, 2, s)) { err = "glm window: shared expert gate/up"; return false; }
+                    gf::swiglu_q8_rows(W.sh_g + (size_t) t0 * FFs, W.sh_u + (size_t) t0 * FFs, g.swiglu_shexp, FFs, T,
+                                       (uint8_t*) W.sh_hq + (size_t) t0 * W.sh_hq_s, W.sh_hq_s, s);
+                    if (Ly.sh_down.q != nullptr) {
+                        gf::MvJob jd{Ly.sh_down.q, (const uint8_t*) W.sh_hq + (size_t) t0 * W.sh_hq_s, nullptr,
+                                     W.sh_out + (size_t) t0 * E, nullptr, 1.0f, Ly.sh_down.type, FFs, E};
+                        jd.ncol = T;
+                        jd.xq_cstride = (int64_t) W.sh_hq_s;
+                        jd.y_cstride = E;
+                        if (!gf::mv(&jd, 1, s)) { err = "glm window: shared expert down"; return false; }
+                        sh_out = W.sh_out + (size_t) t0 * E;
+                        xa.sh_out = sh_out;
+                    }
+                    if (prof_b) W.mark("moe_sh_mv", s);
+                }
                 cudaStreamWaitEvent(s, W.ev_fetched, 0);
                 if (prof_b) W.mark("moe_fetch_wait", s);
                 // Pass 2: fetched experts + combine all entries in exact plan order

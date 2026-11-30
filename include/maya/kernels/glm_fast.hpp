@@ -286,6 +286,8 @@ __host__ __device__ constexpr inline int lat8_rec_bytes(int kv_lora) { return kv
 
 /// SwiGLU with GLM's clamp (gate above, up both sides) and the q8_1 of h, n values.
 void swiglu_q8(const float* gate, const float* up, float limit, int n, void* hq, cudaStream_t s);
+/// Multi-token SwiGLU + q8_1 quantize across T rows (stride `hq_stride` bytes per token).
+void swiglu_q8_rows(const float* gate, const float* up, float limit, int n, int T, void* hq, size_t hq_stride, cudaStream_t s);
 
 // ---------------------------------------------------------------- the routed experts
 //

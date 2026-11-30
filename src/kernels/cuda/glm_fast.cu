@@ -3961,6 +3961,17 @@ __global__ void swiglu_q8_kernel(const float* __restrict__ gate, const float* __
     q8_1_store_warp((g / (1.0f + expf(-g))) * u, hq + i / 32, threadIdx.x & 31);
 }
 
+__global__ void swiglu_q8_rows_kernel(const float* __restrict__ gate, const float* __restrict__ up, float limit,
+                                      int n, int T, uint8_t* __restrict__ hq, size_t hq_stride) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (t >= T || i >= n) return;   // n % 32 == 0
+    const float g = fminf(gate[(size_t) t * n + i], limit);
+    const float u = fminf(fmaxf(up[(size_t) t * n + i], -limit), limit);
+    auto* dst = (block_q8_1*) (hq + (size_t) t * hq_stride);
+    q8_1_store_warp((g / (1.0f + expf(-g))) * u, dst + i / 32, threadIdx.x & 31);
+}
+
 // ---------------------------------------------------------------- routed experts
 constexpr int ROUTE_THREADS = 320;
 
@@ -8018,6 +8029,13 @@ void mla(const float* q, const uint16_t* wk_b, const uint16_t* wv_b, const uint1
 void swiglu_q8(const float* gate, const float* up, float limit, int n, void* hq, cudaStream_t s) {
     swiglu_q8_kernel<<<(n + 255) / 256, 256, 0, s>>>(gate, up, limit, n, (block_q8_1*) hq);
     launch_check("swiglu_q8");
+}
+
+void swiglu_q8_rows(const float* gate, const float* up, float limit, int n, int T, void* hq, size_t hq_stride, cudaStream_t s) {
+    if (T <= 0 || n <= 0) return;
+    swiglu_q8_rows_kernel<<<dim3((unsigned) ((n + 255) / 256), (unsigned) T), 256, 0, s>>>(
+        gate, up, limit, n, T, (uint8_t*) hq, hq_stride);
+    launch_check("swiglu_q8_rows");
 }
 
 void moe_route(const float* logits, const float* bias, int n_expert, int k, float w_scale, bool norm_w, int layer,
