@@ -668,7 +668,7 @@ public:
                         int n_ah, const float* const* ah_bias, bool lane, int win = 0, int win_n = 0, int win_rows = 0);
     // MAYA_GLM_GROUP_EXPERTS: the routed experts of a batched step's n rows, each distinct one once for its rows
     // (glm_rows.cu); false with err empty: not here (the rows go one by one)
-    bool rows_moe_grouped(int il, int n, std::string& err);
+    bool rows_moe_grouped(int il, int n, std::string& err, bool early_sh = false);
     void fast_service();
     // gate / up / down of one expert from the shards (or its chunk-th of n_chunks pieces)
     void fast_read_part(int il, int e, int role, uint8_t* blob, int chunk = 0, int n_chunks = 1);

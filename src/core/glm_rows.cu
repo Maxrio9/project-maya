@@ -664,16 +664,31 @@ bool Glm5Model::rows_moe(int il, RowSeq* rw, int n, std::string& err) {
     bool pf_pending = false;   // (no prefetch in a batched step)
     // the router and the shared expert's gate / up for every row, then each row's routed experts (and the
     // shared expert's down, which rides their launch) through the token path's own code
+    static const bool early_route_env = [] {
+        const char* v = getenv("MAYA_GLM_WIN_EARLY_ROUTE");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    static const bool fetch_overlap_chk = [] {
+        const char* v = getenv("MAYA_GLM_WIN_FETCH_OVERLAP");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    const bool try_early_sh = early_route_env && fetch_overlap_chk && glmfast::group_experts_on() &&
+                              glmfast::rows_win_route_on() && F->ram_resident && Ly.exl3 &&
+                              maya::kernels::exl3::several_ok() && g.arch != GlmArch::GlmDsa &&
+                              n >= 2 && n <= 16 && F->win.scr != nullptr && F->win.fetch_s != nullptr;
     gf::MvJob j[3];
     j[0] = {Ly.router, nullptr, S->x, S->rlog, nullptr, 1.0f, gf::kTypeBF16, E, g.n_expert};
     j[1] = {Ly.sh_gate.q, S->xq, S->x, S->sh_g, nullptr, 1.0f, Ly.sh_gate.type, E, FFs};
     j[2] = {Ly.sh_up.q, S->xq, S->x, S->sh_u, nullptr, 1.0f, Ly.sh_up.type, E, FFs};
-    if (!mv(j, 3, "router / shared expert")) return false;
+    if (!mv(j, try_early_sh ? 1 : 3, try_early_sh ? "router" : "router / shared expert")) return false;
     // its own error string: `err` is the scheduler's, and a cancelled or failed prompt leaves its text there
     // until the next prompt - read here, it failed every running request (with the setting off too)
     std::string gerr;
-    const bool grouped = glmfast::group_experts_on() && rows_moe_grouped(il, n, gerr);
+    const bool grouped = glmfast::group_experts_on() && rows_moe_grouped(il, n, gerr, try_early_sh);
     if (!gerr.empty()) { err = gerr; return false; }
+    if (try_early_sh && !grouped) {
+        if (!mv(j + 1, 2, "shared expert")) return false;
+    }
     for (int i = 0; !grouped && i < n; ++i) {
         const MoeIo io = {rows(S->x, E, i), rows_q(S->xq, E, i), rows(S->rlog, g.n_expert, i),
                           rows(S->sh_g, FFs, i), rows(S->sh_u, FFs, i), rows(S->ffn, E, i)};
@@ -693,7 +708,7 @@ bool Glm5Model::rows_moe(int il, RowSeq* rw, int n, std::string& err) {
 // expert's down rows of all n rows are one mv_nt (mv's bits for each row - the per-row path's fused down's too).
 // Its route is the same per row: the spares a row's fetch takes are resident for the rows after it, as they are for
 // the next row's route on the per-row path.  False with err empty: not here (the rows run one by one).
-bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err) {
+bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err, bool early_sh) {
     namespace x3 = maya::kernels::exl3;
     FastState* F = fast_;
     RowsState* S = rows_;
@@ -782,6 +797,16 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err) {
         overlap_fetch = fetch_overlap_env && !empty && !win_all_cpu_now && W.fetch_s != nullptr &&
                         W.ev_routed != nullptr && W.ev_fetched != nullptr;
         global_route_now = global_route_on && lane && win_plan != 0ull && keep > 0 && n > 1;
+        if (early_sh && !overlap_fetch) {
+            gf::MvJob shj[2] = {
+                {Ly.sh_gate.q, S->xq, S->x, S->sh_g, nullptr, 1.0f, Ly.sh_gate.type, E, FFs},
+                {Ly.sh_up.q, S->xq, S->x, S->sh_u, nullptr, 1.0f, Ly.sh_up.type, E, FFs},
+            };
+            if (!gf::mv_nt(shj, 2, n, s)) {
+                err = "glm rows: the grouped shared expert gate/up";
+                return false;
+            }
+        }
         int* const scr_eid = (int*) (W.scr + 16);
         gf::MoeRouteWin rw;
         rw.logits = S->rlog;
@@ -803,7 +828,7 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err) {
         rw.sh_gate = S->sh_g;
         rw.sh_up = S->sh_u;
         rw.sh_limit = g.swiglu_shexp;
-        rw.n_ff_sh = Ly.sh_down.q != nullptr ? FFs : 0;
+        rw.n_ff_sh = (early_sh && overlap_fetch) ? 0 : (Ly.sh_down.q != nullptr ? FFs : 0);
         rw.sh_hq = W.sh_hq;
         rw.sh_hq_stride = W.sh_hq_s;
         rw.skip_from = keep;
@@ -828,6 +853,16 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err) {
             }
         }
     } else {
+        if (early_sh) {
+            gf::MvJob shj[2] = {
+                {Ly.sh_gate.q, S->xq, S->x, S->sh_g, nullptr, 1.0f, Ly.sh_gate.type, E, FFs},
+                {Ly.sh_up.q, S->xq, S->x, S->sh_u, nullptr, 1.0f, Ly.sh_up.type, E, FFs},
+            };
+            if (!gf::mv_nt(shj, 2, n, s)) {
+                err = "glm rows: the grouped shared expert gate/up";
+                return false;
+            }
+        }
         const float* no_bias[gf::kAhead] = {nullptr, nullptr, nullptr, nullptr};
         for (int i = 0; i < n; ++i) {
             const gf::MoeDev m = row_dev(i);
@@ -845,7 +880,7 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err) {
         }
     }
     const float* sh_out = nullptr;
-    if (Ly.sh_down.q != nullptr) {
+    if (!(early_sh && overlap_fetch) && Ly.sh_down.q != nullptr) {
         gf::MvJob sd = {Ly.sh_down.q, W.sh_hq, nullptr, W.sh_out, nullptr, 1.0f, Ly.sh_down.type, FFs, E};
         if (!gf::mv_nt(&sd, 1, n, s)) {
             err = "glm rows: the grouped shared expert's down";
@@ -911,6 +946,25 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err) {
             if (!x3::win_experts(xa, s)) {
                 err = "glm rows: the grouped EXL3 resident experts";
                 return false;
+            }
+            if (early_sh) {
+                gf::MvJob shj[2] = {
+                    {Ly.sh_gate.q, S->xq, S->x, S->sh_g, nullptr, 1.0f, Ly.sh_gate.type, E, FFs},
+                    {Ly.sh_up.q, S->xq, S->x, S->sh_u, nullptr, 1.0f, Ly.sh_up.type, E, FFs},
+                };
+                if (!gf::mv_nt(shj, 2, n, s)) {
+                    err = "glm rows: the grouped shared expert gate/up";
+                    return false;
+                }
+                gf::swiglu_q8_rows(S->sh_g, S->sh_u, g.swiglu_shexp, FFs, n, (uint8_t*) W.sh_hq, W.sh_hq_s, s);
+                if (Ly.sh_down.q != nullptr) {
+                    gf::MvJob sd = {Ly.sh_down.q, W.sh_hq, nullptr, W.sh_out, nullptr, 1.0f, Ly.sh_down.type, FFs, E};
+                    if (!gf::mv_nt(&sd, 1, n, s)) {
+                        err = "glm rows: the grouped shared expert's down";
+                        return false;
+                    }
+                    xa.sh_out = W.sh_out;
+                }
             }
             cudaStreamWaitEvent(s, W.ev_fetched, 0);
             xa.grp_ptr = W.grp_ptr2;
