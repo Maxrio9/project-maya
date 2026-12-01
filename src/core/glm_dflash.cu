@@ -143,6 +143,25 @@ static bool dflash_dump_on() {
     return on;
 }
 
+static bool dflash_graph_on() {
+#if defined(MAYA_USE_HIP)
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = getenv("MAYA_GLM_DFLASH_GRAPH");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+#endif
+}
+
+struct DraftDyn {
+    int64_t n_past;
+    int32_t anchor;
+    int32_t per_split;
+    int32_t splits;
+};
+
 // ---- the trunk side: a pass's rows -> the mean of their hc streams (the drafter's feature of that layer)
 __global__ void hc_mean_kernel(const float* __restrict__ R, int hc, int E, float* __restrict__ out) {
     const int t = blockIdx.x;
@@ -205,17 +224,19 @@ __global__ void head_norm_rope_kernel(float* __restrict__ v, int n_heads, const 
 // fused q + k head_norm_rope: grid (n_head + n_kv, B), kHeadDim / 2 threads
 __global__ void qk_norm_rope_kernel(float* __restrict__ q, int n_head, const float* __restrict__ qw,
                                     float* __restrict__ k, int n_kv, const float* __restrict__ kw,
-                                    float eps, int64_t pos0, float theta_base) {
+                                    float eps, int64_t pos0, float theta_base,
+                                    const DraftDyn* __restrict__ dyn = nullptr) {
     __shared__ float red[32];
     const bool is_q = (int) blockIdx.x < n_head;
     const int h = is_q ? (int) blockIdx.x : (int) blockIdx.x - n_head;
     const int nh = is_q ? n_head : n_kv, row = blockIdx.y, j = threadIdx.x;
+    const int64_t p0 = dyn != nullptr ? dyn->n_past : pos0;
     float* p = (is_q ? q : k) + ((size_t) row * nh + h) * kHeadDim;
     const float* w = is_q ? qw : kw;
     const float x0 = p[j], x1 = p[j + kHeadDim / 2];
     const float r = rsqrtf(block_sum(x0 * x0 + x1 * x1, red) / (float) kHeadDim + eps);
     const float a = x0 * r * w[j], b = x1 * r * w[j + kHeadDim / 2];
-    const float theta = (float) (pos0 + row) * powf(theta_base, -2.0f * (float) j / (float) kHeadDim);
+    const float theta = (float) (p0 + row) * powf(theta_base, -2.0f * (float) j / (float) kHeadDim);
     float sn, cs;
     sincosf(theta, &sn, &cs);
     p[j] = a * cs - b * sn;
@@ -408,7 +429,12 @@ __global__ void __launch_bounds__(256) attn_split_kernel(const float* __restrict
                                                          const float* __restrict__ Kb, const float* __restrict__ Vb,
                                                          int rows, int n_head, int n_kv, int64_t n_past, int ring,
                                                          int window, float scale, int per_split,
-                                                         float* __restrict__ part) {
+                                                         float* __restrict__ part,
+                                                         const DraftDyn* __restrict__ dyn = nullptr) {
+    const int ns = dyn != nullptr ? dyn->splits : (int) gridDim.y;
+    if ((int) blockIdx.y >= ns) return;
+    const int64_t np = dyn != nullptr ? dyn->n_past : n_past;
+    const int ps = dyn != nullptr ? dyn->per_split : per_split;
     __shared__ float qs[kAttnQ * (kHeadDim + 1)];
     __shared__ float ks[kAttnKeys * (kHeadDim + 1)];
     __shared__ float vs[kAttnKeys * kHeadDim];
@@ -416,9 +442,9 @@ __global__ void __launch_bounds__(256) attn_split_kernel(const float* __restrict
     __shared__ float mrun[kAttnQ], lrun[kAttnQ], corr[kAttnQ];
     __shared__ long long kp[kAttnKeys];   // the key's position, -1 a block key, -2 none
     const int t = threadIdx.x, kvh = blockIdx.x, G = n_head / n_kv, nq = G * rows, kvd = n_kv * kHeadDim;
-    const int64_t lo0 = n_past - window + 1 > 0 ? n_past - window + 1 : 0;
-    const int nc = n_past > lo0 ? (int) (n_past - lo0) : 0, nk = nc + rows;
-    const int k0 = blockIdx.y * per_split, k1 = min(nk, k0 + per_split);
+    const int64_t lo0 = np - window + 1 > 0 ? np - window + 1 : 0;
+    const int nc = np > lo0 ? (int) (np - lo0) : 0, nk = nc + rows;
+    const int k0 = blockIdx.y * ps, k1 = min(nk, k0 + ps);
     // query q = g x rows + i: head kvh x G + g at row i
     for (int e = t; e < kAttnQ * kHeadDim; e += blockDim.x) {
         const int q = e / kHeadDim, d = e % kHeadDim;
@@ -471,7 +497,7 @@ __global__ void __launch_bounds__(256) attn_split_kernel(const float* __restrict
             const int q = (t >> 4) + 16 * r;
             float sv = -INFINITY;
             // row i reads the context at or past its own window's start
-            if (q < nq && pos != -2 && (pos == -1 || pos >= n_past + q % rows - window + 1)) {
+            if (q < nq && pos != -2 && (pos == -1 || pos >= np + q % rows - window + 1)) {
                 float a = 0.0f;
 #pragma unroll 8
                 for (int e = 0; e < kHeadDim; ++e) a += qs[q * (kHeadDim + 1) + e] * ks[j * (kHeadDim + 1) + e];
@@ -512,14 +538,16 @@ __global__ void __launch_bounds__(256) attn_split_kernel(const float* __restrict
 
 // block (head, row), kHeadDim threads: the splits' partials of that query into its attention output
 __global__ void attn_merge_kernel(const float* __restrict__ part, int splits, int rows, int n_head, int n_kv,
-                                  float* __restrict__ out, BlkQ8_1* __restrict__ aq = nullptr) {
+                                  float* __restrict__ out, BlkQ8_1* __restrict__ aq = nullptr,
+                                  const DraftDyn* __restrict__ dyn = nullptr) {
     const int h = blockIdx.x, i = blockIdx.y, d = threadIdx.x, G = n_head / n_kv;
     const int kvh = h / G, q = (h % G) * rows + i;
+    const int ns = dyn != nullptr ? dyn->splits : splits;
     float M = -INFINITY;
-    for (int s = 0; s < splits; ++s) M = fmaxf(M, part[(((size_t) s * n_kv + kvh) * kAttnQ + q) * kAttnPart]);
+    for (int s = 0; s < ns; ++s) M = fmaxf(M, part[(((size_t) s * n_kv + kvh) * kAttnQ + q) * kAttnPart]);
     float L = 0.0f, a = 0.0f;
     if (M != -INFINITY)
-        for (int s = 0; s < splits; ++s) {
+        for (int s = 0; s < ns; ++s) {
             const float* P = part + (((size_t) s * n_kv + kvh) * kAttnQ + q) * kAttnPart;
             if (P[0] == -INFINITY) continue;
             const float f = __expf(P[0] - M);
@@ -700,12 +728,13 @@ __device__ float tab_at(const uint8_t* tab, int type, int rank, int row, int e) 
 // pick of row i - 1.  tok[i] = the pick, conf[i] = its softmax probability among the row's k scores.
 __global__ void walk_kernel(const int* __restrict__ cand, const float* __restrict__ lg, const float* __restrict__ gate,
                             int k, int rank, const uint8_t* __restrict__ prev_tab, const uint8_t* __restrict__ next_tab,
-                            int tab_type, int anchor, int n, int* __restrict__ tok, float* __restrict__ conf) {
+                            int tab_type, int anchor, int n, int* __restrict__ tok, float* __restrict__ conf,
+                            const DraftDyn* __restrict__ dyn = nullptr) {
     __shared__ float as[1024];
     __shared__ float s[kTopKMax];
     __shared__ int pred;
     const int r = threadIdx.x, lane = r & 31, w = r >> 5, nw = (int) (blockDim.x >> 5);
-    if (r == 0) pred = anchor;
+    if (r == 0) pred = dyn != nullptr ? dyn->anchor : anchor;
     __syncthreads();
     for (int i = 0; i < n; ++i) {
         as[r] = tab_at(prev_tab, tab_type, rank, pred, r) * gate[(size_t) i * rank + r];
@@ -818,6 +847,19 @@ struct GlmDflash::Impl {
     float* conf_h = nullptr;
     float* emb_h = nullptr;            // pinned: the block's embedding rows
     cudaEvent_t emb_ev = nullptr;      // ... their last copy to the device
+    DraftDyn* dyn_d = nullptr;         // dynamic per-round scalars (n_past, anchor, per_split, splits)
+    DraftDyn* dyn_h = nullptr;         // pinned mirror updated alongside emb_h under emb_ev
+#if !defined(MAYA_USE_HIP)
+    struct DraftGraph {
+        int B = 0, head_type = 0, head_mma = 0;
+        const void* head_w = nullptr;
+        cudaStream_t s = nullptr;
+        cudaGraphExec_t exec[3] = {nullptr, nullptr, nullptr};
+    };
+    std::vector<DraftGraph> graphs;
+    cudaStream_t graph_warm_s = nullptr;
+    bool graph_disabled = false;
+#endif
     std::vector<float> mask_row;
     int head_mma = -1;                 // the head's several columns on the tensor cores (-1: not decided yet)
     const void* head_mma_w = nullptr;  // ... for this head's weights
@@ -867,7 +909,13 @@ GlmDflash::~GlmDflash() {
     if (d_->tok_h) cudaFreeHost(d_->tok_h);
     if (d_->conf_h) cudaFreeHost(d_->conf_h);
     if (d_->emb_h) cudaFreeHost(d_->emb_h);
+    if (d_->dyn_h) cudaFreeHost(d_->dyn_h);
     if (d_->emb_ev) cudaEventDestroy(d_->emb_ev);
+#if !defined(MAYA_USE_HIP)
+    for (auto& g : d_->graphs)
+        for (cudaGraphExec_t e : g.exec)
+            if (e) cudaGraphExecDestroy(e);
+#endif
     for (cudaEvent_t e : d_->head_ev)
         if (e) cudaEventDestroy(e);
     if (d_->ds) cudaStreamDestroy(d_->ds);
@@ -1117,7 +1165,7 @@ bool GlmDflash::load(const std::string& path, int dev, std::string& err) {
                         al((size_t) B * m.q8(qd)) + al((size_t) B * m.q8(m.n_ff)) + al((size_t) B * m.top_k * f4) +
                         al((size_t) B * m.top_k * sizeof(int)) + al((size_t) B * kTopKSlices * m.top_k * f4) +
                         al((size_t) B * kTopKSlices * m.top_k * sizeof(int)) + al((size_t) B * sizeof(int)) + al((size_t) B * f4) +
-                        al((size_t) kAttnSplits * m.n_kv * kAttnQ * kAttnPart * f4);
+                        al((size_t) kAttnSplits * m.n_kv * kAttnQ * kAttnPart * f4) + al(sizeof(DraftDyn));
     if (!ck(cudaMalloc(&m.buf, need), "buffers", err)) return false;
     m.buf_bytes = need;
     uint8_t* p = (uint8_t*) m.buf;
@@ -1162,6 +1210,7 @@ bool GlmDflash::load(const std::string& path, int dev, std::string& err) {
     m.tok = (int*) tb((size_t) B * sizeof(int));
     m.conf = tf((size_t) B);
     m.attn_part = tf((size_t) kAttnSplits * m.n_kv * kAttnQ * kAttnPart);
+    m.dyn_d = (DraftDyn*) tb(sizeof(DraftDyn));
     if ((size_t) (p - (uint8_t*) m.buf) > need) {
         err = "glm dflash: the buffers overflowed their estimate";
         return false;
@@ -1172,7 +1221,8 @@ bool GlmDflash::load(const std::string& path, int dev, std::string& err) {
     if (!ck(st_e, "the staging", err) ||
         !ck(cudaHostAlloc((void**) &m.tok_h, (size_t) B * sizeof(int), cudaHostAllocPortable), "pinned", err) ||
         !ck(cudaHostAlloc((void**) &m.conf_h, (size_t) B * f4, cudaHostAllocPortable), "pinned", err) ||
-        !ck(cudaHostAlloc((void**) &m.emb_h, (size_t) B * m.E * f4, cudaHostAllocPortable), "pinned", err))
+        !ck(cudaHostAlloc((void**) &m.emb_h, (size_t) B * m.E * f4, cudaHostAllocPortable), "pinned", err) ||
+        !ck(cudaHostAlloc((void**) &m.dyn_h, sizeof(DraftDyn), cudaHostAllocPortable), "pinned", err))
         return false;
     m.kv_pos_h.assign((size_t) m.ring, -1);
     m.st_pos.assign((size_t) m.ring, -1);
@@ -1382,14 +1432,6 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
         m.mask_row.resize((size_t) E);
         tt->to_float(emb + (size_t) m.mask_tok * row_b, m.mask_row.data(), E);
     }
-    // emb_h may still feed the previous draft's copy: wait for that copy alone (the whole stream would wait for the
-    // injection queued just before - the host then enqueued the draft ~0.3 ms late each round)
-    if (m.emb_ev == nullptr) cudaEventCreateWithFlags(&m.emb_ev, cudaEventDisableTiming);
-    cudaEventSynchronize(m.emb_ev);
-    tt->to_float(emb + (size_t) anchor * row_b, m.emb_h, E);
-    for (int t = 1; t < B; ++t) std::memcpy(m.emb_h + (size_t) t * E, m.mask_row.data(), (size_t) E * sizeof(float));
-    cudaMemcpyAsync(m.h, m.emb_h, (size_t) B * E * sizeof(float), cudaMemcpyHostToDevice, s);
-    cudaEventRecord(m.emb_ev, s);
     // (x: the float rows xq was quantized from, w.n_in apart - what F32 / BF16 weights read: xf_for)
     const auto job = [](const Impl::Mat& w, const void* xq, const float* x, float* y) {
         gf::MvJob j{w.w, xq, xf_for(w.type, x), y, nullptr, 1.0f, w.type, w.n_in, w.n_out};
@@ -1430,6 +1472,213 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
     }
     const bool fused = dflash_fused_on() && !dflash_dump_on();
     const bool can_e = fused && (E % 256 == 0);
+    // head geometry and MMA/dp4a decision computed upfront so CUDA graph capture knows (hsplit, timed, jh.approx)
+    const int n = B - 1;
+    Impl::HeadSplit& hs = m.hs;
+    const int slice = (m.V + kTopKSlices - 1) / kTopKSlices;
+    const int s_lo = hs.lo != nullptr ? hs.c0 / slice : 0, s_hi = kTopKSlices - s_lo;
+    const size_t cand_n = (size_t) n * s_hi * m.top_k;
+    const bool hsplit = hs.lo != nullptr && n <= hs.rows && hs.c0 % slice == 0 && s_lo > 0 && s_lo < kTopKSlices &&
+                        cand_n * (sizeof(int) + sizeof(float)) <= hs.cand_bytes;
+    gf::MvJob jh{hsplit ? hs.lo->q : head.q, m.xq, m.x, m.logits, nullptr, 1.0f, head.type, E, hsplit ? hs.c0 : m.V};
+    if (head.type == 0) jh.w = head.f32;
+    jh.ncol = n;
+    m.head_type = head.type;
+    jh.xq_cstride = (int64_t) m.q8(E);
+    jh.xf_cstride = E;
+    jh.y_cstride = m.V;
+    // the head's several columns on the tensor cores (MvJob::approx) or the dp4a kernel, whichever this device runs
+    // faster: the first drafts of a full block alternate the two and time the head with events (read after the
+    // draft's own sync), the median of kHeadSamples each decides (a Q8_0 head at 7 columns: RTX 3090 2.3 against
+    // 1.1 ms; RTX 5060 Ti 1.6 against 1.7, where dp4a already reads at the memory's speed).
+    // MAYA_GLM_DFLASH_HEAD_MMA=0/1 forces either
+    bool timed = false;
+    if (n >= 5) {
+        if (m.head_mma_w != jh.w) {   // a new head: decide again
+            m.head_mma_w = jh.w;
+            m.head_mma = -1;
+            m.head_t[0].clear();
+            m.head_t[1].clear();
+            const char* v = getenv("MAYA_GLM_DFLASH_HEAD_MMA");
+            if (v != nullptr && v[0]) m.head_mma = std::atoi(v) != 0 ? 1 : 0;
+        }
+        if (m.head_mma < 0 && n == m.block - 1) {
+            if (m.head_ev[0] == nullptr) {
+                cudaEventCreate(&m.head_ev[0]);
+                cudaEventCreate(&m.head_ev[1]);
+            }
+            m.head_try = (int) ((m.head_t[0].size() + m.head_t[1].size()) % 2);
+            jh.approx = m.head_try == 1;
+            timed = true;
+        } else if (m.head_mma >= 0) {
+            jh.approx = m.head_mma == 1;
+        }
+    }
+#if !defined(MAYA_USE_HIP)
+    const bool can_graph =
+        dflash_graph_on() && !m.graph_disabled && m.graph_warm_s == s &&
+        fused && can_e && split && !hsplit && !timed && m.n_layer >= 2 &&
+        splits <= kAttnSplits && (n < 5 || m.head_mma >= 0) &&
+        (B * m.n_ff) % 256 == 0 && m.dyn_d != nullptr && m.dyn_h != nullptr;
+#else
+    const bool can_graph = false;
+#endif
+    // emb_h (and dyn_h) may still feed the previous draft's copy: wait for that copy alone (the whole stream would wait
+    // for the injection queued just before - the host then enqueued the draft ~0.3 ms late each round)
+    if (m.emb_ev == nullptr) cudaEventCreateWithFlags(&m.emb_ev, cudaEventDisableTiming);
+    cudaEventSynchronize(m.emb_ev);
+    tt->to_float(emb + (size_t) anchor * row_b, m.emb_h, E);
+    for (int t = 1; t < B; ++t) std::memcpy(m.emb_h + (size_t) t * E, m.mask_row.data(), (size_t) E * sizeof(float));
+    cudaMemcpyAsync(m.h, m.emb_h, (size_t) B * E * sizeof(float), cudaMemcpyHostToDevice, s);
+    if (can_graph) {
+        *m.dyn_h = DraftDyn{n_past, anchor, per_split, splits};
+        cudaMemcpyAsync(m.dyn_d, m.dyn_h, sizeof(DraftDyn), cudaMemcpyHostToDevice, s);
+    }
+    cudaEventRecord(m.emb_ev, s);
+
+#if !defined(MAYA_USE_HIP)
+    if (can_graph) {
+        const auto emit_pre = [&](int il, const DraftDyn* dyn) -> bool {
+            const auto& Ly = m.L[(size_t) il];
+            rms_rows_q8_1_kernel<<<B, 256, 0, s>>>(m.h, E, Ly.attn_norm, m.eps, E, m.x, E, (BlkQ8_1*) m.xq);
+            gf::MvJob jc = cols(job(Ly.attn_conv, m.xq, m.x, m.cbuf), B, m.q8(E), cd);
+            if (!gf::mv(&jc, 1, s)) { err = "glm dflash: attn conv proj"; return false; }
+            const bool need_qkv_xf = xf_for(Ly.q.type, m.xc) != nullptr || xf_for(Ly.k.type, m.xc) != nullptr ||
+                                     xf_for(Ly.v.type, m.xc) != nullptr;
+            conv_q8_1_kernel<<<dim3(E / 256, B), 256, 0, s>>>(m.x, m.cbuf, cd, Ly.attn_base, E, m.taps, m.group,
+                                                             need_qkv_xf ? m.xc : nullptr, (BlkQ8_1*) m.xq);
+            gf::MvJob j3[3] = {cols(job(Ly.q, m.xq, m.xc, m.q), B, m.q8(E), qd),
+                               cols(job(Ly.k, m.xq, m.xc, m.kb), B, m.q8(E), kvd),
+                               cols(job(Ly.v, m.xq, m.xc, m.vb), B, m.q8(E), kvd)};
+            if (!gf::mv(j3, 3, s)) { err = "glm dflash: q / k / v"; return false; }
+            qk_norm_rope_kernel<<<dim3(m.n_head + m.n_kv, B), kHeadDim / 2, 0, s>>>(
+                m.q, m.n_head, Ly.q_norm, m.kb, m.n_kv, Ly.k_norm, m.eps, n_past, m.rope_base, dyn);
+            return true;
+        };
+        const auto emit_post = [&](int il, const DraftDyn* dyn) -> bool {
+            const auto& Ly = m.L[(size_t) il];
+            const size_t lay = (size_t) il * m.ring * kvd;
+            attn_split_kernel<<<dim3(m.n_kv, dyn != nullptr ? kAttnSplits : splits), 256, 0, s>>>(
+                m.q, m.Kr + lay, m.Vr + lay, m.kv_pos, m.kb, m.vb, B, m.n_head, m.n_kv, n_past, m.ring, m.window,
+                scale, per_split, m.attn_part, dyn);
+            const bool need_o_xf = xf_for(Ly.o.type, m.a) != nullptr;
+            attn_merge_kernel<<<dim3(m.n_head, B), kHeadDim, 0, s>>>(
+                m.attn_part, splits, B, m.n_head, m.n_kv, need_o_xf ? m.a : nullptr, (BlkQ8_1*) m.aq, dyn);
+            gf::MvJob jo = cols(job(Ly.o, m.aq, m.a, m.o), B, m.q8(qd), E);
+            if (!gf::mv(&jo, 1, s)) { err = "glm dflash: attn output"; return false; }
+            conv_add_kernel<<<dim3(E / 256, B), 256, 0, s>>>(m.o, m.cbuf, cd, Ly.attn_base, E, m.taps, m.group, m.h);
+            rms_rows_q8_1_kernel<<<B, 256, 0, s>>>(m.h, E, Ly.ffn_norm, m.eps, E, m.x, E, (BlkQ8_1*) m.xq);
+            gf::MvJob jf = cols(job(Ly.ffn_conv, m.xq, m.x, m.cbuf), B, m.q8(E), cd);
+            if (!gf::mv(&jf, 1, s)) { err = "glm dflash: ffn conv proj"; return false; }
+            const bool need_gu_xf = xf_for(Ly.gate.type, m.xc) != nullptr || xf_for(Ly.up.type, m.xc) != nullptr;
+            conv_q8_1_kernel<<<dim3(E / 256, B), 256, 0, s>>>(m.x, m.cbuf, cd, Ly.ffn_base, E, m.taps, m.group,
+                                                             need_gu_xf ? m.xc : nullptr, (BlkQ8_1*) m.xq);
+            gf::MvJob j2[2] = {cols(job(Ly.gate, m.xq, m.xc, m.gt), B, m.q8(E), m.n_ff),
+                               cols(job(Ly.up, m.xq, m.xc, m.up), B, m.q8(E), m.n_ff)};
+            if (!gf::mv(j2, 2, s)) { err = "glm dflash: ffn gate / up"; return false; }
+            const bool need_dn_xf = xf_for(Ly.down.type, m.act) != nullptr;
+            silu_mul_q8_1_kernel<<<(B * m.n_ff) / 256, 256, 0, s>>>(m.gt, m.up, need_dn_xf ? m.act : nullptr,
+                                                                    (BlkQ8_1*) m.actq);
+            gf::MvJob jd = cols(job(Ly.down, m.actq, m.act, m.o), B, m.q8(m.n_ff), E);
+            if (!gf::mv(&jd, 1, s)) { err = "glm dflash: ffn down"; return false; }
+            conv_add_kernel<<<dim3(E / 256, B), 256, 0, s>>>(m.o, m.cbuf, cd, Ly.ffn_base, E, m.taps, m.group, m.h);
+            return true;
+        };
+        const auto emit_tail = [&](const DraftDyn* dyn) -> bool {
+            rms_rows_q8_1_kernel<<<n, 256, 0, s>>>(m.h + E, E, m.out_norm, m.eps, E, m.x, E, (BlkQ8_1*) m.xq);
+            const bool head_ok = gf::mv(&jh, 1, s);
+            gf::MvJob jg = cols(job(m.sel_hidden, m.xq, m.x, m.sg), n, m.q8(E), m.rank);
+            if (!head_ok || !gf::mv(&jg, 1, s)) {
+                err = "glm dflash: the head / the selector gate (head type " + std::to_string(head.type) + ")";
+                return false;
+            }
+            topk_part_kernel<<<dim3(kTopKSlices, n), 256, (size_t) slice * sizeof(float), s>>>(
+                m.logits, m.V, m.top_k, slice, m.part_id, m.part_lg, kTopKSlices, 0);
+            topk_merge_kernel<<<n, 32, (size_t) kTopKSlices * m.top_k * (sizeof(float) + sizeof(int)), s>>>(
+                m.part_id, m.part_lg, m.top_k, m.sel_id, m.sel_lg);
+            walk_kernel<<<1, m.rank, 0, s>>>(m.sel_id, m.sel_lg, m.sg, m.top_k, m.rank, m.sel_prev, m.sel_next,
+                                             m.sel_type, anchor, n, m.tok, m.conf, dyn);
+            cudaMemcpyAsync(m.tok_h, m.tok, (size_t) n * sizeof(int), cudaMemcpyDeviceToHost, s);
+            cudaMemcpyAsync(m.conf_h, m.conf, (size_t) n * sizeof(float), cudaMemcpyDeviceToHost, s);
+            return true;
+        };
+        const int hm = jh.approx ? 1 : 0;
+        Impl::DraftGraph* dg = nullptr;
+        for (auto& g : m.graphs) {
+            if (g.B == B && g.head_type == head.type && g.head_mma == hm && g.head_w == jh.w && g.s == s) {
+                dg = &g;
+                break;
+            }
+        }
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        if (dg == nullptr && m.graphs.size() < 16 && cudaStreamIsCapturing(s, &cs) == cudaSuccess &&
+            cs == cudaStreamCaptureStatusNone) {
+            Impl::DraftGraph cand{};
+            cand.B = B;
+            cand.head_type = head.type;
+            cand.head_mma = hm;
+            cand.head_w = jh.w;
+            cand.s = s;
+            const auto capture_seg = [&](auto&& fn, cudaGraphExec_t& out_exec) -> bool {
+                if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+                    cudaGetLastError();
+                    return false;
+                }
+                const bool body_ok = fn();
+                cudaGraph_t g = nullptr;
+                const cudaError_t ee = cudaStreamEndCapture(s, &g);
+                if (!body_ok || ee != cudaSuccess || g == nullptr) {
+                    if (g != nullptr) cudaGraphDestroy(g);
+                    cudaGetLastError();
+                    return false;
+                }
+                const cudaError_t ie = cudaGraphInstantiate(&out_exec, g, 0);
+                cudaGraphDestroy(g);
+                if (ie != cudaSuccess || out_exec == nullptr) {
+                    out_exec = nullptr;
+                    cudaGetLastError();
+                    return false;
+                }
+                return true;
+            };
+            bool ok = capture_seg([&] { return emit_pre(0, m.dyn_d); }, cand.exec[0]);
+            ok = ok && capture_seg([&] { return emit_post(0, m.dyn_d) && emit_pre(1, m.dyn_d); }, cand.exec[1]);
+            ok = ok && capture_seg([&] {
+                     if (!emit_post(1, m.dyn_d)) return false;
+                     for (int il = 2; il < m.n_layer; ++il)
+                         if (!emit_pre(il, m.dyn_d) || !emit_post(il, m.dyn_d)) return false;
+                     return emit_tail(m.dyn_d);
+                 }, cand.exec[2]);
+            if (ok) {
+                m.graphs.push_back(cand);
+                dg = &m.graphs.back();
+                std::fprintf(stderr, "glm dflash: captured 3-part CUDA graph (B=%d, head_type=%d, mma=%d)\n",
+                             B, head.type, hm);
+            } else {
+                for (cudaGraphExec_t e : cand.exec)
+                    if (e) cudaGraphExecDestroy(e);
+                m.graph_disabled = true;
+            }
+        }
+        if (dg != nullptr) {
+            m.head_timed = false;
+            cudaGraphLaunch(dg->exec[0], s);
+            if (m.inj_pending && !m.ev_kv.empty()) cudaStreamWaitEvent(s, m.ev_kv[0], 0);
+            cudaGraphLaunch(dg->exec[1], s);
+            if (m.inj_pending) {
+                if ((size_t) m.n_layer <= m.ev_kv.size())
+                    cudaStreamWaitEvent(s, m.ev_kv[(size_t) (m.n_layer - 1)], 0);
+                m.inj_pending = false;
+            }
+            cudaGraphLaunch(dg->exec[2], s);
+            m.pend_s = s;
+            m.pend_n = n;
+            m.pend_p_min = p_min;
+            return true;
+        }
+    }
+#endif
+
     for (int il = 0; il < m.n_layer; ++il) {
         const auto& Ly = m.L[(size_t) il];
         // attention
@@ -1536,53 +1785,11 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
     }
     m.inj_pending = false;
     // the mask rows' final norm, the target's head, the selector's gate, the candidates and the walk
-    const int n = B - 1;
     if (can_e) {
         rms_rows_q8_1_kernel<<<n, 256, 0, s>>>(m.h + E, E, m.out_norm, m.eps, E, m.x, E, (BlkQ8_1*) m.xq);
     } else {
         rms_rows_kernel<<<n, 256, 0, s>>>(m.h + E, E, m.out_norm, m.eps, E, m.x, E);
         gf::quantize_q8_1(m.x, m.xq, n * E, s);
-    }
-    // the head split (split_head): the helper's columns there while this half runs here, each side its slices' top k
-    Impl::HeadSplit& hs = m.hs;
-    const int slice = (m.V + kTopKSlices - 1) / kTopKSlices;
-    const int s_lo = hs.lo != nullptr ? hs.c0 / slice : 0, s_hi = kTopKSlices - s_lo;
-    const size_t cand_n = (size_t) n * s_hi * m.top_k;
-    const bool hsplit = hs.lo != nullptr && n <= hs.rows && hs.c0 % slice == 0 && s_lo > 0 && s_lo < kTopKSlices &&
-                       cand_n * (sizeof(int) + sizeof(float)) <= hs.cand_bytes;
-    gf::MvJob jh{hsplit ? hs.lo->q : head.q, m.xq, m.x, m.logits, nullptr, 1.0f, head.type, E, hsplit ? hs.c0 : m.V};
-    if (head.type == 0) jh.w = head.f32;
-    jh.ncol = n;
-    m.head_type = head.type;
-    jh.xq_cstride = (int64_t) m.q8(E);
-    jh.xf_cstride = E;
-    jh.y_cstride = m.V;
-    // the head's several columns on the tensor cores (MvJob::approx) or the dp4a kernel, whichever this device runs
-    // faster: the first drafts of a full block alternate the two and time the head with events (read after the
-    // draft's own sync), the median of kHeadSamples each decides (a Q8_0 head at 7 columns: RTX 3090 2.3 against
-    // 1.1 ms; RTX 5060 Ti 1.6 against 1.7, where dp4a already reads at the memory's speed).
-    // MAYA_GLM_DFLASH_HEAD_MMA=0/1 forces either
-    bool timed = false;
-    if (n >= 5) {
-        if (m.head_mma_w != jh.w) {   // a new head: decide again
-            m.head_mma_w = jh.w;
-            m.head_mma = -1;
-            m.head_t[0].clear();
-            m.head_t[1].clear();
-            const char* v = getenv("MAYA_GLM_DFLASH_HEAD_MMA");
-            if (v != nullptr && v[0]) m.head_mma = std::atoi(v) != 0 ? 1 : 0;
-        }
-        if (m.head_mma < 0 && n == m.block - 1) {
-            if (m.head_ev[0] == nullptr) {
-                cudaEventCreate(&m.head_ev[0]);
-                cudaEventCreate(&m.head_ev[1]);
-            }
-            m.head_try = (int) ((m.head_t[0].size() + m.head_t[1].size()) % 2);
-            jh.approx = m.head_try == 1;
-            timed = true;
-        } else if (m.head_mma >= 0) {
-            jh.approx = m.head_mma == 1;
-        }
     }
     bool hi_ok = true;
     if (hsplit) {
@@ -1633,12 +1840,14 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
                                      anchor, n, m.tok, m.conf);
     cudaMemcpyAsync(m.tok_h, m.tok, (size_t) n * sizeof(int), cudaMemcpyDeviceToHost, s);
     cudaMemcpyAsync(m.conf_h, m.conf, (size_t) n * sizeof(float), cudaMemcpyDeviceToHost, s);
+#if !defined(MAYA_USE_HIP)
+    m.graph_warm_s = s;
+#endif
     m.pend_s = s;
     m.pend_n = n;
     m.pend_p_min = p_min;
     return true;
 }
-
 bool GlmDflash::draft_finish(std::vector<int32_t>& out, std::string& err, std::vector<float>* conf, int n_min,
                              float p_cum) {
     Impl& m = *d_;
