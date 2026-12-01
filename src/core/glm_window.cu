@@ -385,6 +385,12 @@ bool Glm5Model::win_alloc(int tmax, std::string& err) {
         err = "glm window: the pinned window buffers did not allocate";
         return false;
     }
+    if (W.scr != nullptr && W.scr_h != nullptr) {
+        // (bits 8-15: the group's own slots, where a clash's fallback stays - moe_route)
+        W.scr_h[8] = 0xFF00u | (0x00FFu << 16);
+        W.scr_h[9] = 0x00FFu | (0xFF00u << 16);
+        cudaMemcpy(W.scr + 8, W.scr_h + 8, 2 * sizeof(unsigned int), cudaMemcpyHostToDevice);
+    }
     if (W.fetch_s == nullptr) {
 #if !defined(MAYA_USE_HIP)
         int lo = 0, hi = 0;
@@ -1419,7 +1425,7 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
 }
 
 bool Glm5Model::window(const int32_t* tokens, int T, int32_t* out, std::string& err,
-                       const maya::kernels::SamplerParams* sp) {
+                       const maya::kernels::SamplerParams* sp, bool fresh) {
     if (fast_ == nullptr || T < 1 || T > kWinMax) {
         err = "glm window: needs the fast path and 1.." + std::to_string(kWinMax) + " tokens";
         return false;
@@ -1445,11 +1451,14 @@ bool Glm5Model::window(const int32_t* tokens, int T, int32_t* out, std::string& 
     // between tokens: every device idle, the tiers' edits in; the recurrent states saved (window_commit restores them)
     for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
         cudaSetDevice(m->dev_);
-        cudaStreamSynchronize(m->fast_->cs);
+        if (m->fast_->win.tmax < kWinMax || m->fast_->lp.empty() || m->fast_->rc.empty())
+            cudaStreamSynchronize(m->fast_->cs);
         if (!m->win_alloc(kWinMax, err)) return false;
         if (!m->fast_boundary(err)) return false;
-        // (a window of one token keeps it: nothing to restore)
-        if (T > 1 && !m->spec_kda_copy(false)) {
+        // (a window of one token keeps it: nothing to restore; skip copy when win_commit_part left kda_bak_ current)
+        const bool cur = m->kda_bak_cur_ && !fresh;
+        m->kda_bak_cur_ = false;
+        if (T > 1 && !cur && !m->spec_kda_copy(false)) {
             err = "glm window: the recurrent-state backup did not allocate";
             return false;
         }
@@ -1458,18 +1467,9 @@ bool Glm5Model::window(const int32_t* tokens, int T, int32_t* out, std::string& 
         m->fast_->win.piped = false;
         m->fast_->win.per_token = false;
         auto& Wm = m->fast_->win;
-        if (Wm.scr != nullptr) {
-            // the claim and sticky words of both groups; words 8 / 9: the claim words that leave group A slots 0-3
-            // and group B slots 4-7 (a staggered window's layer halves: fast_moe_window)
+        if (Wm.scr != nullptr)
+            // the claim and sticky words of both groups; words 8 / 9 hold the static group claim masks (initialized in win_alloc)
             cudaMemsetAsync(Wm.scr, 0, 4 * sizeof(unsigned int), m->fast_->cs);
-            if (Wm.scr_h != nullptr) {
-                // (bits 8-15: the group's own slots, where a clash's fallback stays - moe_route)
-                Wm.scr_h[8] = 0xFF00u | (0x00FFu << 16);
-                Wm.scr_h[9] = 0x00FFu | (0xFF00u << 16);
-                cudaMemcpyAsync(Wm.scr + 8, Wm.scr_h + 8, 2 * sizeof(unsigned int), cudaMemcpyHostToDevice,
-                                m->fast_->cs);
-            }
-        }
     }
     cudaSetDevice(dev_);
     hlap(WH.h_setup);
