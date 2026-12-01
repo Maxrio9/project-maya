@@ -549,7 +549,11 @@ bool Glm5Model::fast_dsa_window(int il, int64_t p0, int t0, int T, std::string& 
     if (!gf::mv(j, 5, s)) { err = "glm window: dsa projections"; return false; }
     mark("dsa_proj_mv");
     // every token's caches first (a query reads only positions up to its own, and only completed pools)
-    for (int t = t0; t < t0 + T; ++t) {
+    static const bool dsa_prep_batch = [] {
+        const char* v = getenv("MAYA_GLM_WIN_DSA_PREP_BATCH");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    const auto make_dsa_prep = [&](int t) {
         gf::DsaPrepArgs d;
         d.qr_raw = W.qr_raw + (size_t) t * g.q_lora;
         d.q_a_norm = Ly.q_a_norm;
@@ -574,7 +578,12 @@ bool Glm5Model::fast_dsa_window(int il, int64_t p0, int t0, int T, std::string& 
         d.ring = ik_ring_;
         d.p = (int) (p0 + t);
         d.eps = g.norm_eps;
-        gf::dsa_prep(d, s);
+        return d;
+    };
+    if (dsa_prep_batch && T > 1 && !kv_streamed(kv_, il) && g.idx_key <= 128 && g.idx_kpool <= 16) {
+        gf::dsa_prep_win(make_dsa_prep(t0), T, W.qrq_s, s);
+    } else {
+        for (int t = t0; t < t0 + T; ++t) gf::dsa_prep(make_dsa_prep(t), s);
     }
     mark("dsa_prep");
     gf::MvJob j2[2];

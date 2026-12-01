@@ -3240,6 +3240,80 @@ __global__ void __launch_bounds__(256) kda_rec_win_kernel(const float* __restric
     for (int ii = 0; ii < 64; ++ii) Sh[(half * 64 + ii) * HD + j] = reg[ii];
 }
 
+#if !defined(MAYA_USE_HIP)
+__global__ void __launch_bounds__(64) kda_rec_win_split_kernel(
+    const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
+    const float* __restrict__ g1, const float* __restrict__ beta_raw, float* __restrict__ state,
+    int n_head, float* __restrict__ o_tmp, float* __restrict__ sred_tmp, int n_tok) {
+    constexpr int HD = 128;
+    const int h = blockIdx.x, cg = blockIdx.y;
+    const int t = threadIdx.x, lane = t & 31, half = t >> 5, j = cg * 32 + lane;
+    const size_t d_inner = (size_t) n_head * HD;
+    __shared__ float sq[HD], sk[HD], sdec[HD];
+    __shared__ float saccA[2][32], saccO[2][32];
+    float* Sh = state + (size_t) h * HD * HD;
+    float reg[64];
+#pragma unroll
+    for (int ii = 0; ii < 64; ++ii) reg[ii] = Sh[(half * 64 + ii) * HD + j];
+    for (int tok = 0; tok < n_tok; ++tok) {
+        const size_t off = (size_t) tok * d_inner + (size_t) h * HD;
+        sq[t] = q[off + t];
+        sq[t + 64] = q[off + t + 64];
+        sk[t] = k[off + t];
+        sk[t + 64] = k[off + t + 64];
+        sdec[t] = __expf(g1[off + t]);
+        sdec[t + 64] = __expf(g1[off + t + 64]);
+        __syncthreads();
+        float A = 0.0f;
+#pragma unroll
+        for (int ii = 0; ii < 64; ++ii) {
+            const int i = half * 64 + ii;
+            const float s = reg[ii] * sdec[i];
+            reg[ii] = s;
+            A += s * sk[i];
+        }
+        saccA[half][lane] = A;
+        __syncthreads();
+        const float b = 1.0f / (1.0f + expf(-beta_raw[(size_t) tok * n_head + h]));
+        const float dl = b * (v[off + j] - (saccA[0][lane] + saccA[1][lane]));
+        float O = 0.0f;
+#pragma unroll
+        for (int ii = 0; ii < 64; ++ii) {
+            const int i = half * 64 + ii;
+            const float s2 = reg[ii] + sk[i] * dl;
+            reg[ii] = s2;
+            O += s2 * sq[i];
+        }
+        saccO[half][lane] = O;
+        __syncthreads();
+        if (half == 0) {
+            const float o = (saccO[0][lane] + saccO[1][lane]) * rsqrtf((float) HD);
+            o_tmp[off + j] = o;
+            const float oo = warp_sum(o * o);
+            if (lane == 0) sred_tmp[((size_t) tok * n_head + h) * 4 + cg] = oo;
+        }
+    }
+#pragma unroll
+    for (int ii = 0; ii < 64; ++ii) Sh[(half * 64 + ii) * HD + j] = reg[ii];
+}
+
+__global__ void __launch_bounds__(128) kda_out_win_kernel(
+    const float* __restrict__ o_tmp, const float* __restrict__ sred_tmp, const float* __restrict__ g2,
+    const float* __restrict__ norm_w, float eps, int n_head, uint8_t* __restrict__ out_bytes,
+    size_t out_stride_bytes) {
+    constexpr int HD = 128;
+    const int h = blockIdx.x, tok = blockIdx.y, j = threadIdx.x, lane = j & 31;
+    const size_t d_inner = (size_t) n_head * HD;
+    const size_t off = (size_t) tok * d_inner + (size_t) h * HD;
+    const float* sr = sred_tmp + ((size_t) tok * n_head + h) * 4;
+    const float ss = ((sr[0] + sr[1]) + sr[2]) + sr[3];
+    const float inv = rsqrtf(ss / (float) HD + eps);
+    const float gv = o_tmp[off + j] * inv * norm_w[j] * dsigmoid(g2[off + j]);
+    auto* out_q8 = (block_q8_1*) (out_bytes + (size_t) tok * out_stride_bytes);
+    q8_1_store_warp(gv, out_q8 + h * (HD / 32) + (j >> 5), lane);
+}
+#endif
+
 
 // the DSA latent cache is FP16 (uint16_t bits): read / written in F32
 __device__ __forceinline__ float lat_f(uint16_t v) { return __half2float(__ushort_as_half(v)); }
@@ -3341,6 +3415,91 @@ __global__ void __launch_bounds__(512) dsa_prep_kernel(const MAYA_GRID_CONSTANT 
         for (int m = 0; m < a.kpool; ++m)
             acc += (lg[m] / den) * a.ik_cache[(size_t) tid + (size_t) K * ((pi * a.kpool + m) % a.ring)];
         a.pooled[(size_t) tid + (size_t) K * pi] = acc;
+    }
+}
+
+__global__ void __launch_bounds__(512) dsa_prep_win_kernel(const MAYA_GRID_CONSTANT DsaPrepArgs a, int T,
+                                                            size_t qrq_stride) {
+    __shared__ float sred[32];
+    const int tid = threadIdx.x, lane = tid & 31, b = (int) blockIdx.x;
+    if (b < T) {
+        if (a.qr_raw == nullptr) return;
+        const float* qr_raw = a.qr_raw + (size_t) b * a.q_lora;
+        float* qr = a.qr + (size_t) b * a.q_lora;
+        void* qr_q = (uint8_t*) a.qr_q + (size_t) b * qrq_stride;
+        float vals[4];
+        float ss = 0.0f;
+        int n = 0;
+        for (int e = tid; e < a.q_lora; e += 512, ++n) {
+            vals[n] = qr_raw[e];
+            ss += vals[n] * vals[n];
+        }
+        ss = block_sum(ss, sred);
+        const float inv = rsqrtf(ss / (float) a.q_lora + a.eps);
+        n = 0;
+        for (int e = tid; e < a.q_lora; e += 512, ++n) {
+            const float y = vals[n] * inv * a.q_a_norm[e];
+            qr[e] = y;
+            q8_1_store_warp(y, (block_q8_1*) qr_q + e / 32, lane);
+        }
+        return;
+    }
+    if (b < 2 * T) {
+        const int t = b - T;
+        const int p = a.p + t;
+        const float* kv_raw = a.kv_raw + (size_t) t * a.kv_lora;
+        float v = tid < a.kv_lora ? kv_raw[tid] : 0.0f;
+        const float ss = block_sum(v * v, sred);
+        const float inv = rsqrtf(ss / (float) a.kv_lora + a.eps);
+        if (tid < a.kv_lora) {
+            const float y = v * inv * a.kv_norm[tid];
+            if (a.lat != nullptr) lat_put(a.lat, p, y, a.lat_q8, a.kv_lora, tid);
+            if (a.lat_host != nullptr) {
+                lat_put(a.lat_host, p, y, a.lat_q8, a.kv_lora, tid);
+                const int sl = a.lat_table[p / a.lat_page];
+                if (sl >= 0) lat_put(a.lat_slots, (int64_t) sl * a.lat_page + p % a.lat_page, y, a.lat_q8, a.kv_lora, tid);
+            }
+        }
+        return;
+    }
+    __shared__ float slg[16][128];
+    const int K = a.idx_key;
+    for (int t = 0; t < T; ++t) {
+        const int p = a.p + t;
+        const float* ik_raw = a.ik_raw + (size_t) t * K;
+        const float* ig_raw = a.ig_raw + (size_t) t * K;
+        const float v = tid < K ? ik_raw[tid] : 0.0f;
+        const float s1 = block_sum(v, sred);
+        const float s2 = block_sum(v * v, sred);
+        const float mu = s1 / (float) K;
+        const float inv = rsqrtf(s2 / (float) K - mu * mu + a.eps);
+        if (tid < K) {
+            a.ik_cache[(size_t) K * (p % a.ring) + tid] = (v - mu) * inv * a.k_norm_w[tid] + a.k_norm_b[tid];
+            a.ig_cache[(size_t) K * (p % a.ring) + tid] = ig_raw[tid];
+        }
+        if ((p + 1) % a.kpool == 0) {
+            __syncthreads();
+            const int pi = (p + 1) / a.kpool - 1;
+            if (tid < K) {
+                float mx = -INFINITY;
+                for (int m = 0; m < a.kpool; ++m) {
+                    const float lv = a.ig_cache[(size_t) tid + (size_t) K * ((pi * a.kpool + m) % a.ring)] + a.ape[tid + K * m];
+                    slg[m][tid] = lv;
+                    mx = fmaxf(mx, lv);
+                }
+                float den = 0.0f;
+                for (int m = 0; m < a.kpool; ++m) {
+                    const float ev = expf(slg[m][tid] - mx);
+                    slg[m][tid] = ev;
+                    den += ev;
+                }
+                float acc = 0.0f;
+                for (int m = 0; m < a.kpool; ++m)
+                    acc += (slg[m][tid] / den) * a.ik_cache[(size_t) tid + (size_t) K * ((pi * a.kpool + m) % a.ring)];
+                a.pooled[(size_t) tid + (size_t) K * pi] = acc;
+            }
+        }
+        __syncthreads();
     }
 }
 
@@ -7991,7 +8150,7 @@ void kda_win(const KdaPrepArgs& a, const float* beta_raw, float* state, const fl
     static float* kda_tmp[64] = {};
     static size_t kda_tmp_cap[64] = {};
     const size_t di = (size_t) a.n_head * a.head_dim;
-    const size_t need = (size_t) 5 * 8 * di;
+    const size_t need = (size_t) 6 * 8 * di + (size_t) 8 * a.n_head * 4;
     if (kda_tmp[dev] == nullptr || kda_tmp_cap[dev] < need) {
         if (kda_tmp[dev] != nullptr) cudaFree(kda_tmp[dev]);
         if (cudaMalloc(&kda_tmp[dev], need * sizeof(float)) != cudaSuccess) {
@@ -8010,8 +8169,24 @@ void kda_win(const KdaPrepArgs& a, const float* beta_raw, float* state, const fl
     pa.g1 = base + 24 * di;
     pa.g2 = base + 32 * di;
     kda_prep_win_kernel<<<dim3(a.n_head, 11), 128, 0, s>>>(pa, n_tok);
-    kda_rec_win_kernel<<<a.n_head, 256, 0, s>>>(pa.out[0], pa.out[1], pa.out[2], pa.g1, beta_raw, state, pa.g2,
-                                                norm_w, eps, a.n_head, (uint8_t*) out_q8_1, out_stride_bytes, n_tok);
+#if !defined(MAYA_USE_HIP)
+    static const bool kda_split = [] {
+        const char* v = getenv("MAYA_GLM_KDA_WIN_SPLIT");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    if (kda_split) {
+        float* o_tmp = base + 40 * di;
+        float* sred_tmp = base + 48 * di;
+        kda_rec_win_split_kernel<<<dim3(a.n_head, 4), 64, 0, s>>>(
+            pa.out[0], pa.out[1], pa.out[2], pa.g1, beta_raw, state, a.n_head, o_tmp, sred_tmp, n_tok);
+        kda_out_win_kernel<<<dim3(a.n_head, n_tok), 128, 0, s>>>(
+            o_tmp, sred_tmp, pa.g2, norm_w, eps, a.n_head, (uint8_t*) out_q8_1, out_stride_bytes);
+    } else
+#endif
+    {
+        kda_rec_win_kernel<<<a.n_head, 256, 0, s>>>(pa.out[0], pa.out[1], pa.out[2], pa.g1, beta_raw, state, pa.g2,
+                                                    norm_w, eps, a.n_head, (uint8_t*) out_q8_1, out_stride_bytes, n_tok);
+    }
     launch_check("kda_win");
 }
 
@@ -8063,6 +8238,25 @@ void kda_gather(const KdaGatherArgs& a, cudaStream_t s) {
 void dsa_prep(const DsaPrepArgs& a, cudaStream_t s) {
     dsa_prep_kernel<<<3, 512, 0, s>>>(a);
     launch_check("dsa_prep");
+}
+
+void dsa_prep_win(const DsaPrepArgs& a0, int T, size_t qrq_stride, cudaStream_t s) {
+    if (T <= 1 || a0.idx_key > 128 || a0.kpool > 16 || a0.lat_host != nullptr) {
+        for (int t = 0; t < T; ++t) {
+            DsaPrepArgs d = a0;
+            if (d.qr_raw) d.qr_raw += (size_t) t * d.q_lora;
+            if (d.qr) d.qr += (size_t) t * d.q_lora;
+            if (d.qr_q) d.qr_q = (uint8_t*) d.qr_q + (size_t) t * qrq_stride;
+            if (d.kv_raw) d.kv_raw += (size_t) t * d.kv_lora;
+            if (d.ik_raw) d.ik_raw += (size_t) t * d.idx_key;
+            if (d.ig_raw) d.ig_raw += (size_t) t * d.idx_key;
+            d.p += t;
+            dsa_prep(d, s);
+        }
+        return;
+    }
+    dsa_prep_win_kernel<<<2 * T + 1, 512, 0, s>>>(a0, T, qrq_stride);
+    launch_check("dsa_prep_win");
 }
 
 namespace {
