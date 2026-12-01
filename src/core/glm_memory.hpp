@@ -55,6 +55,16 @@ inline bool skip_empty_on() {
     }();
     return on;
 }
+// MAYA_GLM_ROWS_WIN_ROUTE: bounded 16-slot scratch + batched moe_route_win / moe_fetch_win in rows_moe_grouped
+inline bool rows_win_route_on() {
+    static const bool on = [] {
+        if (const char* v = std::getenv("MAYA_GLM_ROWS_WIN_ROUTE")) return std::atoi(v) != 0;
+        const char* rr = std::getenv("MAYA_GLM_RAM_RESIDENT");
+        const char* rf = std::getenv("MAYA_GLM_WIN_ROUTE_FUSED");
+        return (rr != nullptr && std::atoi(rr) != 0) && (rf == nullptr || std::atoi(rf) != 0);
+    }();
+    return on;
+}
 
 // All inputs are bytes. On an APU the GPU pool and pinned host allocations spend
 // the same physical memory; the runtime's GTT/carve-out size is not free RAM.

@@ -32,6 +32,7 @@
 #include "maya/core/mtp_rows.hpp"
 #include "maya/kernels/exl3.hpp"
 #include "maya/kernels/sampler.hpp"
+#include "maya/core/glm_req_knobs.hpp"
 
 #include "ggml.h"
 
@@ -701,9 +702,11 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err) {
     const auto& Ly = F->L[(size_t) il];
     const int E = g.n_embd, FFs = g.n_ff_exp * g.n_shared, K = g.n_exp_used;
     if (n < 2) return false;
-    const bool wide = n > F->rows_group && n <= F->rows_scr_rows && F->all_in_vram;   // (MAYA_GLM_MULTI_MTP)
-    if ((n > F->rows_group && !wide) || F->rows_scr == nullptr || W.mplan_ptr == nullptr || W.tmax < n ||
-        (Ly.exl3 && (W.wh == nullptr || !x3::several_ok()))) {
+    const bool win_route = glmfast::rows_win_route_on() && F->ram_resident && Ly.exl3 && x3::several_ok() &&
+                           g.arch != GlmArch::GlmDsa && n <= 16 && W.scr != nullptr;
+    const bool wide = n > F->rows_group && n <= F->rows_scr_rows && (F->all_in_vram || win_route);
+    if ((n > F->rows_group && !wide) || (!win_route && F->rows_scratch == nullptr) || F->rows_scr == nullptr ||
+        W.mplan_ptr == nullptr || W.tmax < n || (Ly.exl3 && (W.wh == nullptr || !x3::several_ok()))) {
         static std::atomic<bool> told{false};   // (a run with the setting on that never groups should say so; both
         if (!told.exchange(true)) {            //  parts' threads get here)
             std::fprintf(stderr, "glm rows: CUDA%d a group of %d rows runs its experts row by row (grouping set up for "
@@ -735,19 +738,82 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err) {
         }
         return m;
     };
-    const float* no_bias[gf::kAhead] = {nullptr, nullptr, nullptr, nullptr};
-    for (int i = 0; i < n; ++i) {
-        const gf::MoeDev m = row_dev(i);
-        const MoeIo io = {row_at(S->x, E, i), rowq_at(S->xq, E, i), row_at(S->rlog, g.n_expert, i),
-                          row_at(S->sh_g, FFs, i), row_at(S->sh_u, FFs, i), row_at(S->ffn, E, i)};
-        fast_moe_route(il, io, m, (uint8_t*) W.sh_hq + (size_t) i * W.sh_hq_s, false, 0, no_bias, lane, i, n, 1);
-        ++F->expected;
-        if (empty) continue;
-        if (skip_empty) {
-            gf::moe_wait_fetch(m, E, K, Ly.blob, s);
-        } else {
-            gf::moe_wait(m, E, s);
-            gf::moe_fetch(m, K, Ly.blob, s);
+    if (win_route) {
+        const int keep = il == mtp_il_ ? 8 : glmfast::trunk_skip_from(il);
+        static const int promote_min_start = [] {
+            const char* v = getenv("MAYA_GLM_PROMOTE_MIN");
+            return v ? std::max(0, std::atoi(v)) : 0;
+        }();
+        const int promote_min = glmknob::get(glmknob::PromoteMin, promote_min_start);
+        static const bool all_cpu_env = [] {
+            const char* v = getenv("MAYA_GLM_WIN_ALLCPU");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        static const int win_allcpu_max_t = [] {
+            const char* v = getenv("MAYA_GLM_WIN_ALLCPU_MAX_T");
+            return v != nullptr ? std::atoi(v) : 0;
+        }();
+        unsigned long long win_plan = F->cpu_plan;
+        if (F->cpu_plan != 0ull &&
+            ((all_cpu_env && F->win_lane[0] != nullptr && F->win_lane[1] != nullptr) ||
+             (win_allcpu_max_t > 0 && n <= win_allcpu_max_t))) {
+            win_plan = 0ull;
+            for (int f = 1; f <= 8; ++f) win_plan |= (unsigned long long) f << (4 * f);
+        }
+        const bool win_all_cpu_now = lane && (win_plan == 0x876543210ull);
+        int* const scr_eid = (int*) (W.scr + 16);
+        gf::MoeRouteWin rw;
+        rw.logits = S->rlog;
+        rw.bias = Ly.router_bias;
+        rw.n_expert = g.n_expert;
+        rw.k = K;
+        rw.w_scale = g.w_scale;
+        rw.norm_w = g.norm_w != 0;
+        rw.layer = il;
+        rw.x = S->x;
+        rw.n_embd = E;
+        rw.md = md;
+        rw.mplan_ptr = W.mplan_ptr;
+        rw.mplan_w = W.mplan_w;
+        rw.mplan_id = W.mplan_id;
+        rw.mfetch = W.mfetch;
+        rw.mcpu_flag = W.mcpu_flag;
+        rw.cpu_seq_w = W.cpu_seq_w;
+        rw.sh_gate = S->sh_g;
+        rw.sh_up = S->sh_u;
+        rw.sh_limit = g.swiglu_shexp;
+        rw.n_ff_sh = Ly.sh_down.q != nullptr ? FFs : 0;
+        rw.sh_hq = W.sh_hq;
+        rw.sh_hq_stride = W.sh_hq_s;
+        rw.skip_from = keep;
+        rw.cpu_plan = lane ? win_plan : 0ull;
+        rw.promote_min = promote_min;
+        rw.scr_used = W.scr;
+        rw.scr_eid = scr_eid;
+        rw.reset_scr = true;
+        rw.t0 = 0;
+        rw.T = n;
+        rw.parx_done = W.scr + 12;
+        gf::moe_route_win(rw, s);
+        F->expected += n;
+        if (!empty && !win_all_cpu_now) {
+            gf::moe_fetch_win(W.mfetch, W.mplan_ptr, n * 8, Ly.blob, s);
+        }
+    } else {
+        const float* no_bias[gf::kAhead] = {nullptr, nullptr, nullptr, nullptr};
+        for (int i = 0; i < n; ++i) {
+            const gf::MoeDev m = row_dev(i);
+            const MoeIo io = {row_at(S->x, E, i), rowq_at(S->xq, E, i), row_at(S->rlog, g.n_expert, i),
+                              row_at(S->sh_g, FFs, i), row_at(S->sh_u, FFs, i), row_at(S->ffn, E, i)};
+            fast_moe_route(il, io, m, (uint8_t*) W.sh_hq + (size_t) i * W.sh_hq_s, false, 0, no_bias, lane, i, n, 1);
+            ++F->expected;
+            if (empty) continue;
+            if (skip_empty) {
+                gf::moe_wait_fetch(m, E, K, Ly.blob, s);
+            } else {
+                gf::moe_wait(m, E, s);
+                gf::moe_fetch(m, K, Ly.blob, s);
+            }
         }
     }
     const float* sh_out = nullptr;

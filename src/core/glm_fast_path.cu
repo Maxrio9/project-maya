@@ -1318,15 +1318,15 @@ bool Glm5Model::fast_setup(std::string& err) {
         // answer slots, the grouping) is the verify window's, its rows a window's tokens (win_alloc).  Both before the
         // pool takes the card.
         if (glmfast::group_experts_on() && rows_ != nullptr) {
-            // (MAYA_GLM_MULTI_MTP: a group's verify windows take more rows than it has conversations - the rows past
-            // the conversations' own name earlier rows' slots, and group only while every expert is in VRAM)
+            const bool win_route = glmfast::rows_win_route_on();
             const int mm = multi_mtp_setting() > 0 ? multi_mtp_cap() : 0;
-            const int R = std::min(mm > 0 ? 8 : rows_max(), n_parts_ > 1 ? split_rows_setting() : seq_count());
-            const int RT = std::max(R, mm);
+            const int R_base = std::min(mm > 0 ? 8 : rows_max(), n_parts_ > 1 ? split_rows_setting() : seq_count());
+            const int RT = std::max(R_base, mm);
+            const int R = win_route ? std::min<int>(gf::kMaxMvNt, std::max(R_base, mm)) : R_base;
             if (R >= 2) {
-                const size_t extra = (size_t) (R - 1) * 8 * sstride;
+                const size_t extra = win_route ? 0 : (size_t) (R_base - 1) * 8 * sstride;
                 std::vector<unsigned long long> sp((size_t) RT * 8);
-                if (cudaMalloc(&F->rows_scratch, extra) != cudaSuccess ||
+                if ((extra > 0 && cudaMalloc(&F->rows_scratch, extra) != cudaSuccess) ||
                     cudaMalloc((void**) &F->rows_scr, sp.size() * sizeof(unsigned long long)) != cudaSuccess) {
                     cudaGetLastError();
                     err = "glm fast: the grouped rows' scratch slots (" + std::to_string(extra >> 20) +
@@ -1334,8 +1334,12 @@ bool Glm5Model::fast_setup(std::string& err) {
                     return false;
                 }
                 for (size_t i = 0; i < sp.size(); ++i) {
-                    const size_t j = i % ((size_t) R * 8);
-                    sp[i] = (unsigned long long) (j < 8 ? F->scratch + j * sstride : F->rows_scratch + (j - 8) * sstride);
+                    if (extra == 0) {
+                        sp[i] = (unsigned long long) (F->scratch + (i % 16u) * sstride);
+                    } else {
+                        const size_t j = i % ((size_t) R_base * 8);
+                        sp[i] = (unsigned long long) (j < 8 ? F->scratch + j * sstride : F->rows_scratch + (j - 8) * sstride);
+                    }
                 }
                 cudaMemcpy(F->rows_scr, sp.data(), sp.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice);
                 F->scratch_bytes += extra;
@@ -1347,8 +1351,9 @@ bool Glm5Model::fast_setup(std::string& err) {
                 cpu_win_alloc(F, g, exl3_);   // the merged CPU lane's rows (win_cpu_merged)
                 F->rows_group = R;
                 F->rows_scr_rows = RT;
-                std::fprintf(stderr, "glm fast: CUDA%d grouped rows' experts (MAYA_GLM_GROUP_EXPERTS): up to %d rows, "
-                             "%.0f MB of scratch slots and %.0f MB of route state\n", dev_, R, (double) extra / 1e6,
+                std::fprintf(stderr, "glm fast: CUDA%d grouped rows' experts (MAYA_GLM_GROUP_EXPERTS%s): up to %d rows, "
+                             "%.0f MB of scratch slots and %.0f MB of route state\n", dev_,
+                             win_route ? "+win_route" : "", R, (double) extra / 1e6,
                              (double) (f0 > f1 ? f0 - f1 : 0) / 1e6);
             }
         }
