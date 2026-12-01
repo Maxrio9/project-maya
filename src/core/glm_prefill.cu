@@ -2237,8 +2237,20 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                                      cudaGetErrorString(e));
                 }
             }
-            const cublasStatus_t st = cublasSgemm(S->blas, CUBLAS_OP_T, CUBLAS_OP_N, n, Tn, Kd, &alpha, S->w32, Kd, X,
-                                                  ldx, &zero, Y + r0, ldy);
+            static const bool sgemm_tf32 = [] {
+                const char* v = getenv("MAYA_GLM_SGEMM_TF32");
+                return v != nullptr && std::atoi(v) != 0;
+            }();
+            cublasStatus_t st = CUBLAS_STATUS_SUCCESS;
+#if !defined(MAYA_USE_HIP)
+            if (sgemm_tf32)
+                st = cublasGemmEx(S->blas, CUBLAS_OP_T, CUBLAS_OP_N, n, Tn, Kd, &alpha, S->w32, CUDA_R_32F, Kd, X,
+                                  CUDA_R_32F, ldx, &zero, Y + r0, CUDA_R_32F, ldy, CUBLAS_COMPUTE_32F_FAST_TF32,
+                                  CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            else
+#endif
+                st = cublasSgemm(S->blas, CUBLAS_OP_T, CUBLAS_OP_N, n, Tn, Kd, &alpha, S->w32, Kd, X, ldx, &zero,
+                                 Y + r0, ldy);
             gemm_fail(st, "sgemm", S->w32, X, Y + r0, n, Tn, Kd, Kd, ldx, ldy);
             blas_ck(st, "sgemm");
         }
