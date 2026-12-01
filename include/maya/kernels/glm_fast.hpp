@@ -240,6 +240,7 @@ void dsa_select_rows(const DsaSelectRows& a, int n, int kpool, cudaStream_t s);
 /// token path's bit for bit
 bool dsa_select_all_on();
 void dsa_select_all(int n_vis, int kpool, int n_sel, int pos, int* cells, cudaStream_t s);
+void dsa_select_all_win(int p0, int t_count, int kpool, int tail, int64_t cells_stride, int* cells, cudaStream_t s);
 /// Absorbed MLA for one token, per head: q_abs = wk_b_h . q_h, scores over the selected latents,
 /// softmax, ctx, out_h = wv_b_h . ctx; writes the q8_1 of the n_head * v_head output.
 /// lat_q8: the cache holds INT8 latent records (see lat8_rec_bytes), else FP16 rows of kv_lora.

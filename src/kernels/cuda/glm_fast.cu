@@ -2636,10 +2636,12 @@ __device__ __forceinline__ void grid_barrier(unsigned long long* ctr, unsigned i
     if (threadIdx.x == 0) {
         __threadfence();
         const unsigned long long v = atomicAdd(ctr, 1ull);
-        const unsigned long long target = (v / nb + 1) * nb;
+        const unsigned long long target = nb == 32 ? (v & ~31ull) + 32 : (v / nb + 1) * nb;
         while (*(volatile unsigned long long*) ctr < target) {
         }
+#if defined(MAYA_USE_HIP)
         __threadfence();
+#endif
     }
     __syncthreads();
 }
@@ -2824,38 +2826,11 @@ __device__ __forceinline__ void hc3_block(const HcArgs& a, const unsigned int nb
         if (lane == 0) smix[m] = t;
     }
     __syncthreads();
-    const float inv = rsqrtf(smix[24] / (float) (hc * n_embd) + a.norm_eps);
-    if (warp == 0) {
-        if (lane < hc) {
-            const float pre_v = dsigmoid(smix[lane] * inv * a.w_scale[0] + a.w_base[lane]) + a.hc_eps;
-            s_pre[lane] = pre_v;
-            if (b == 0) {
-                a.pre[lane] = pre_v;
-                a.post[lane] = 2.0f * dsigmoid(smix[hc + lane] * inv * a.w_scale[1] + a.w_base[hc + lane]);
-            }
-        }
-        const int l = lane & 15, d = l >> 2, s = l & 3;
-        float c = smix[2 * hc + d + hc * s] * inv * a.w_scale[2] + a.w_base[2 * hc + d + hc * s];
-        float mx = fmaxf(c, __shfl_xor_sync(0xffffffffu, c, 4));
-        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 8));
-        const float ex = __expf(c - mx);
-        float den = ex + __shfl_xor_sync(0xffffffffu, ex, 4);
-        den += __shfl_xor_sync(0xffffffffu, den, 8);
-        c = ex / den + a.hc_eps;
-        {
-            float sm = c + __shfl_xor_sync(0xffffffffu, c, 1);
-            sm += __shfl_xor_sync(0xffffffffu, sm, 2);
-            c = c / (a.hc_eps + sm);
-        }
-        for (int it = 1; it < a.iters; ++it) {
-            float sm = c + __shfl_xor_sync(0xffffffffu, c, 4);
-            sm += __shfl_xor_sync(0xffffffffu, sm, 8);
-            c = c / (a.hc_eps + sm);
-            sm = c + __shfl_xor_sync(0xffffffffu, c, 1);
-            sm += __shfl_xor_sync(0xffffffffu, sm, 2);
-            c = c / (a.hc_eps + sm);
-        }
-        if (b == 0 && lane < 16) a.comb[d * hc + s] = c;
+    if (warp == 0 && lane < hc) {
+        const float inv = rsqrtf(smix[24] / (float) (hc * n_embd) + a.norm_eps);
+        const float pre_v = dsigmoid(smix[lane] * inv * a.w_scale[0] + a.w_base[lane]) + a.hc_eps;
+        s_pre[lane] = pre_v;
+        if (b == 0) a.pre[lane] = pre_v;
     }
     __syncthreads();
     float ss2 = 0.0f;
@@ -2877,6 +2852,32 @@ __device__ __forceinline__ void hc3_block(const HcArgs& a, const unsigned int nb
         const float xv = s_mixed[tid] * inv2 * a.norm_w[e];
         a.x[e] = xv;
         q8_1_store_warp(xv, (block_q8_1*) a.xq + e / 32, lane);
+    } else if (b == 0 && warp == 4) {
+        const float inv = rsqrtf(smix[24] / (float) (hc * n_embd) + a.norm_eps);
+        if (lane < hc)
+            a.post[lane] = 2.0f * dsigmoid(smix[hc + lane] * inv * a.w_scale[1] + a.w_base[hc + lane]);
+        const int l = lane & 15, d = l >> 2, s = l & 3;
+        float c = smix[2 * hc + d + hc * s] * inv * a.w_scale[2] + a.w_base[2 * hc + d + hc * s];
+        float mx = fmaxf(c, __shfl_xor_sync(0xffffffffu, c, 4));
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 8));
+        const float ex = __expf(c - mx);
+        float den = ex + __shfl_xor_sync(0xffffffffu, ex, 4);
+        den += __shfl_xor_sync(0xffffffffu, den, 8);
+        c = ex / den + a.hc_eps;
+        {
+            float sm = c + __shfl_xor_sync(0xffffffffu, c, 1);
+            sm += __shfl_xor_sync(0xffffffffu, sm, 2);
+            c = c / (a.hc_eps + sm);
+        }
+        for (int it = 1; it < a.iters; ++it) {
+            float sm = c + __shfl_xor_sync(0xffffffffu, c, 4);
+            sm += __shfl_xor_sync(0xffffffffu, sm, 8);
+            c = c / (a.hc_eps + sm);
+            sm = c + __shfl_xor_sync(0xffffffffu, c, 1);
+            sm += __shfl_xor_sync(0xffffffffu, sm, 2);
+            c = c / (a.hc_eps + sm);
+        }
+        if (lane < 16) a.comb[d * hc + s] = c;
     }
 }
 __global__ void __launch_bounds__(HC_THREADS) hc3_kernel(const MAYA_GRID_CONSTANT HcArgs a) {
@@ -3720,47 +3721,85 @@ __global__ void __launch_bounds__(256) headwise_gemv_kernel(const uint16_t* __re
 // ... the same for ncol columns at once (a verify window's tokens): column c reads in + c * in_s and writes out + c *
 // out_s / q8 + c * q8_s blocks; each row's BF16 weights are loaded once for every column, and each (row, column) sum is
 // row_dot_bf16's arithmetic, bit for bit
+template<int NC, bool K128>
 __global__ void __launch_bounds__(256) headwise_gemv_cols_kernel(const uint16_t* __restrict__ W, const float* __restrict__ in,
-                                                                int64_t in_s, int R, int K, int ncol,
+                                                                int64_t in_s, int R, int K,
                                                                 float* __restrict__ out, int64_t out_s,
                                                                 block_q8_1* __restrict__ q8, int64_t q8_s) {
-    __shared__ float s_o[kMaxMvCols][32];
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    __shared__ float s_o[NC][32];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int row0 = blockIdx.x * 32;   // R % 32 == 0: a block never straddles heads
     const int h = row0 / R;
+    if constexpr (K128) {
+        (void) K;
+        __shared__ float sx[NC][128];
+        const float* xh = in + (size_t) h * 128;
+        for (int i = tid; i < NC * 32; i += 256) {
+            const int c = i >> 5, e4 = i & 31;
+            *(float4*) &sx[c][e4 * 4] = *(const float4*) (xh + (size_t) c * in_s + e4 * 4);
+        }
+        __syncthreads();
+        const int hlane = lane & 15, sub = lane >> 4;
+#pragma unroll 1
+        for (int r = 0; r < 2; ++r) {
+            const int row = row0 + warp * 4 + r * 2 + sub;
+            const uint4* r8 = (const uint4*) (W + (size_t) row * 128);
+            const uint4 w = __ldcs(&r8[hlane]);
+            float s[NC];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int row = row0 + warp * 4 + j;
-        const uint4* r8 = (const uint4*) (W + (size_t) row * K);
-        float s[kMaxMvCols];
+            for (int c = 0; c < NC; ++c) {
+                const float4 a = *(const float4*) &sx[c][hlane * 8];
+                const float4 b = *(const float4*) &sx[c][hlane * 8 + 4];
+                // + 0.0f normalizes -0.0f to +0.0f, matching warp_sum(s) adding +0.0f from inactive lanes 16..31
+                s[c] = (__uint_as_float(w.x << 16) * a.x + __uint_as_float(w.x & 0xffff0000u) * a.y +
+                        __uint_as_float(w.y << 16) * a.z + __uint_as_float(w.y & 0xffff0000u) * a.w +
+                        __uint_as_float(w.z << 16) * b.x + __uint_as_float(w.z & 0xffff0000u) * b.y +
+                        __uint_as_float(w.w << 16) * b.z + __uint_as_float(w.w & 0xffff0000u) * b.w) +
+                       0.0f;
+            }
 #pragma unroll
-        for (int c = 0; c < kMaxMvCols; ++c) s[c] = 0.0f;
-        for (int k = lane; k < K / 8; k += 32) {
-            const uint4 w = r8[k];
+            for (int c = 0; c < NC; ++c) {
+                float v = s[c];
 #pragma unroll
-            for (int c = 0; c < kMaxMvCols; ++c)
-                if (c < ncol) {
-                    const float4* x4 = (const float4*) (in + c * in_s + (size_t) h * K);
+                for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                if (hlane == 0) s_o[c][warp * 4 + r * 2 + sub] = v;
+            }
+        }
+    } else {
+        const float* xh = in + (size_t) h * K;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int row = row0 + warp * 4 + j;
+            const uint4* r8 = (const uint4*) (W + (size_t) row * K);
+            float s[NC];
+#pragma unroll
+            for (int c = 0; c < NC; ++c) s[c] = 0.0f;
+            for (int k = lane; k < K / 8; k += 32) {
+                const uint4 w = __ldcs(&r8[k]);
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    const float4* x4 = (const float4*) (xh + (size_t) c * in_s);
                     const float4 a = x4[2 * k], b = x4[2 * k + 1];
                     s[c] += __uint_as_float(w.x << 16) * a.x + __uint_as_float(w.x & 0xffff0000u) * a.y +
                             __uint_as_float(w.y << 16) * a.z + __uint_as_float(w.y & 0xffff0000u) * a.w +
                             __uint_as_float(w.z << 16) * b.x + __uint_as_float(w.z & 0xffff0000u) * b.y +
                             __uint_as_float(w.w << 16) * b.z + __uint_as_float(w.w & 0xffff0000u) * b.w;
                 }
-        }
+            }
 #pragma unroll
-        for (int c = 0; c < kMaxMvCols; ++c)
-            if (c < ncol) {
+            for (int c = 0; c < NC; ++c) {
                 const float v = warp_sum(s[c]);
                 if (lane == 0) s_o[c][warp * 4 + j] = v;
             }
+        }
     }
     __syncthreads();
     if (warp == 0)
-        for (int c = 0; c < ncol; ++c) {
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
             const float v = s_o[c][lane];
-            if (out) out[c * out_s + row0 + lane] = v;
-            if (q8) q8_1_store_warp(v, q8 + c * q8_s + row0 / 32, lane);
+            if (out) out[(size_t) c * out_s + row0 + lane] = v;
+            if (q8) q8_1_store_warp(v, q8 + (size_t) c * q8_s + row0 / 32, lane);
         }
 }
 
@@ -8420,6 +8459,15 @@ __global__ void dsa_select_all_kernel(int n_vis, int kpool, int n_sel, int pos, 
         cells[i] = i < full || (i - full < kpool - 1 && i <= pos) ? i : -1;
 }
 
+__global__ void dsa_select_all_win_kernel(int p0, int kpool, int tail, int64_t cells_stride, int* __restrict__ cells) {
+    const int r = blockIdx.y;
+    const int p = p0 + r;
+    const int full = ((p + 1) / kpool) * kpool;
+    const int n_sel = full + tail;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n_sel) cells[(size_t) r * cells_stride + i] = i < full || (i - full < kpool - 1 && i <= p) ? i : -1;
+}
+
 bool dsa_select_all_on() {
     static const bool on = [] {
         const char* v = getenv("MAYA_GLM_DSA_ALL");
@@ -8510,6 +8558,14 @@ void dsa_select_all(int n_vis, int kpool, int n_sel, int pos, int* cells, cudaSt
     launch_check("dsa_select_all");
 }
 
+void dsa_select_all_win(int p0, int t_count, int kpool, int tail, int64_t cells_stride, int* cells, cudaStream_t s) {
+    if (t_count <= 0) return;
+    const int max_n_sel = ((p0 + t_count) / kpool) * kpool + tail;
+    if (max_n_sel <= 0) return;
+    dsa_select_all_win_kernel<<<dim3((max_n_sel + 255) / 256, t_count), 256, 0, s>>>(p0, kpool, tail, cells_stride, cells);
+    launch_check("dsa_select_all_win");
+}
+
 // the split attention of one token: q_abs (n_head x kv_lora) over its selected cells -> ctx; false when the split
 // kernels are not available on this device (mla() then runs its one-kernel form)
 static bool mla_split_attend(const float* q_abs, const uint16_t* lat, const int* cells, int n_sel, int n_head,
@@ -8572,10 +8628,48 @@ void warp_reduce_check(const float* in, float* sum_shfl, float* sum_lanes, float
 }  // namespace hip_expert_bench
 #endif
 
+template<int NC>
+static void launch_headwise_gemv_cols_nc(int blocks, const uint16_t* W, const float* in, int64_t in_s, int R, int K,
+                                         float* out, int64_t out_s, block_q8_1* q8, int64_t q8_s, cudaStream_t s) {
+    if (K == 128)
+        headwise_gemv_cols_kernel<NC, true><<<blocks, 256, 0, s>>>(W, in, in_s, R, K, out, out_s, q8, q8_s);
+    else
+        headwise_gemv_cols_kernel<NC, false><<<blocks, 256, 0, s>>>(W, in, in_s, R, K, out, out_s, q8, q8_s);
+}
+
+static void launch_headwise_gemv_cols(int blocks, const uint16_t* W, const float* in, int64_t in_s, int R, int K,
+                                      int ncol, float* out, int64_t out_s, block_q8_1* q8, int64_t q8_s,
+                                      cudaStream_t s) {
+    for (int base = 0; base < ncol; base += kMaxMvCols) {
+        const int nc = std::min(kMaxMvCols, ncol - base);
+        const float* in_c = in + (size_t) base * in_s;
+        float* out_c = out != nullptr ? out + (size_t) base * out_s : nullptr;
+        block_q8_1* q8_c = q8 != nullptr ? q8 + (size_t) base * q8_s : nullptr;
+        switch (nc) {
+            case 1: launch_headwise_gemv_cols_nc<1>(blocks, W, in_c, in_s, R, K, out_c, out_s, q8_c, q8_s, s); break;
+            case 2: launch_headwise_gemv_cols_nc<2>(blocks, W, in_c, in_s, R, K, out_c, out_s, q8_c, q8_s, s); break;
+            case 3: launch_headwise_gemv_cols_nc<3>(blocks, W, in_c, in_s, R, K, out_c, out_s, q8_c, q8_s, s); break;
+            case 4: launch_headwise_gemv_cols_nc<4>(blocks, W, in_c, in_s, R, K, out_c, out_s, q8_c, q8_s, s); break;
+            case 5: launch_headwise_gemv_cols_nc<5>(blocks, W, in_c, in_s, R, K, out_c, out_s, q8_c, q8_s, s); break;
+            case 6: launch_headwise_gemv_cols_nc<6>(blocks, W, in_c, in_s, R, K, out_c, out_s, q8_c, q8_s, s); break;
+            case 7: launch_headwise_gemv_cols_nc<7>(blocks, W, in_c, in_s, R, K, out_c, out_s, q8_c, q8_s, s); break;
+            case 8: launch_headwise_gemv_cols_nc<8>(blocks, W, in_c, in_s, R, K, out_c, out_s, q8_c, q8_s, s); break;
+            case 9: launch_headwise_gemv_cols_nc<9>(blocks, W, in_c, in_s, R, K, out_c, out_s, q8_c, q8_s, s); break;
+            case 10: launch_headwise_gemv_cols_nc<10>(blocks, W, in_c, in_s, R, K, out_c, out_s, q8_c, q8_s, s); break;
+            case 11: launch_headwise_gemv_cols_nc<11>(blocks, W, in_c, in_s, R, K, out_c, out_s, q8_c, q8_s, s); break;
+            case 12: launch_headwise_gemv_cols_nc<12>(blocks, W, in_c, in_s, R, K, out_c, out_s, q8_c, q8_s, s); break;
+            case 13: launch_headwise_gemv_cols_nc<13>(blocks, W, in_c, in_s, R, K, out_c, out_s, q8_c, q8_s, s); break;
+            case 14: launch_headwise_gemv_cols_nc<14>(blocks, W, in_c, in_s, R, K, out_c, out_s, q8_c, q8_s, s); break;
+            case 15: launch_headwise_gemv_cols_nc<15>(blocks, W, in_c, in_s, R, K, out_c, out_s, q8_c, q8_s, s); break;
+            default: launch_headwise_gemv_cols_nc<16>(blocks, W, in_c, in_s, R, K, out_c, out_s, q8_c, q8_s, s); break;
+        }
+    }
+}
+
 void mla_q_abs(const float* q, int64_t q_stride, const uint16_t* wk_b, int n_head, int qk_nope, int kv_lora, int ncol,
                float* q_abs, int64_t qa_stride, cudaStream_t s) {
-    headwise_gemv_cols_kernel<<<n_head * kv_lora / 32, 256, 0, s>>>(wk_b, q, q_stride, kv_lora, qk_nope, ncol, q_abs,
-                                                                    qa_stride, nullptr, 0);
+    launch_headwise_gemv_cols(n_head * kv_lora / 32, wk_b, q, q_stride, kv_lora, qk_nope, ncol, q_abs, qa_stride,
+                              nullptr, 0, s);
     launch_check("mla_q_abs");
 }
 
@@ -8587,9 +8681,8 @@ bool mla_attend(const float* q_abs, const uint16_t* lat, const int* cells, int n
 
 void mla_out(const float* ctx, int64_t ctx_stride, const uint16_t* wv_b, int n_head, int kv_lora, int v_head, int ncol,
              void* out_q8_1, int64_t out_stride_bytes, cudaStream_t s) {
-    headwise_gemv_cols_kernel<<<n_head * v_head / 32, 256, 0, s>>>(wv_b, ctx, ctx_stride, v_head, kv_lora, ncol, nullptr,
-                                                                   0, (block_q8_1*) out_q8_1,
-                                                                   out_stride_bytes / (int64_t) sizeof(block_q8_1));
+    launch_headwise_gemv_cols(n_head * v_head / 32, wv_b, ctx, ctx_stride, v_head, kv_lora, ncol, nullptr, 0,
+                              (block_q8_1*) out_q8_1, out_stride_bytes / (int64_t) sizeof(block_q8_1), s);
     launch_check("mla_out");
 }
 
