@@ -205,6 +205,37 @@ __device__ __forceinline__ void states4(uint32_t a, uint32_t b, uint32_t (&s)[8]
     s[6] = b >> 4;
     s[7] = b;
 }
+#if !defined(MAYA_USE_HIP)
+// K = 6 (W = 48 words: w0_reg in lanes 0..31, w1_reg in lanes 0..15): exact frag8_int<6> windows via warp shuffle, no stage smem
+__device__ __forceinline__ void states6_shfl(uint32_t w0_reg, uint32_t w1_reg, int lane, uint32_t (&s)[8]) {
+    const int q = lane >> 1;
+    const int odd = lane & 1;
+    const int idx0 = odd ? (3 * q + 1) : (q == 0 ? 47 : 3 * q - 1);
+    const int idx1 = 3 * q + 2 * odd;
+    const int idx2 = 3 * q + 1 + odd;
+    auto get_w = [&](int idx) -> uint32_t {
+        const uint32_t v0 = __shfl_sync(0xffffffffu, w0_reg, idx & 31);
+        const uint32_t v1 = __shfl_sync(0xffffffffu, w1_reg, idx & 15);
+        return idx < 32 ? v0 : v1;
+    };
+    const uint32_t w0 = get_w(idx0);
+    const uint32_t w1 = get_w(idx1);
+    const uint32_t w2 = get_w(idx2);
+    const int s2_0 = odd ? 24 : 8;
+    const uint32_t t0 = fsh32(w1, w0, s2_0), h0 = w0 >> s2_0;
+    s[3] = t0;
+    s[2] = fsh32(t0, h0, 6);
+    s[1] = fsh32(t0, h0, 12);
+    s[0] = fsh32(t0, h0, 18);
+    const uint32_t a1 = odd ? w0 : w1;
+    const int s2_1 = odd ? 0 : 16;
+    const uint32_t t1 = fsh32(w2, a1, s2_1), h1 = a1 >> s2_1;
+    s[7] = t1;
+    s[6] = fsh32(t1, h1, 6);
+    s[5] = fsh32(t1, h1, 12);
+    s[4] = fsh32(t1, h1, 18);
+}
+#endif
 // step p .. p + G - 1's windows (G = 4 or 2) from the two words that hold them
 template <int K, int G>
 __device__ __forceinline__ void states_group(const uint32_t* w, int p, uint32_t* s) {
@@ -549,6 +580,12 @@ __device__ __forceinline__ void slice_frags(const uint32_t (&w)[Words<K2>::R], u
         uint32_t s[8];
         states4(__shfl_sync(0xffffffffu, w[0], (lane + 31) & 31), w[0], s);
         decode_states<cb, Pk>(s, f);
+#if !defined(MAYA_USE_HIP)
+    } else if constexpr (K2 == 12) {
+        uint32_t s[8];
+        states6_shfl(w[0], w[1], lane, s);
+        decode_states<cb, Pk>(s, f);
+#endif
     } else {
         constexpr int W = Words<K2>::W, R = Words<K2>::R;
         __syncwarp();
@@ -619,6 +656,16 @@ struct BlockSmem<8, Tokens> {
     };
     static constexpr uint32_t* stage = nullptr;  // unused for K2 == 8 (__shfl_sync)
 };
+#if !defined(MAYA_USE_HIP)
+template <int Tokens>
+struct BlockSmem<12, Tokens> {
+    union {
+        __half xb[2 * Tokens * kCols];
+        float out[Tokens * kCols];
+    };
+    static constexpr uint32_t* stage = nullptr;  // unused for K2 == 12 (__shfl_sync)
+};
+#endif
 
 // the block's warp index - on AMD with 32-lane waves the wave's, read into a scalar register: block_gemv's tile
 // addresses (tc0 + warp) are then the wave's too, a slice's load a scalar base and the lane's word offset instead of a
@@ -641,12 +688,17 @@ __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int
     const int lane = threadIdx.x & 31, warp = EXL3_WARP(), g = lane >> 2, t = lane & 3;
     const size_t sstride = (size_t) ld * W;
     const uint32_t* tile = tr + ((size_t) (k0 / 16) * ld + tc0 + warp) * W;
-    uint32_t* st = K2 == 8 ? nullptr : (sm.stage + warp * W);
+#if !defined(MAYA_USE_HIP)
+    constexpr bool kNoStage = (K2 == 8 || K2 == 12);
+#else
+    constexpr bool kNoStage = (K2 == 8);
+#endif
+    uint32_t* st = kNoStage ? nullptr : (sm.stage + warp * W);
     const bool rot = warp < nc;
     const int nq = (k1 - k0) / kCols;
     uint32_t wc[8][R], wn[8][R];
 #if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-    constexpr bool kDeferX = (K2 == 8);
+    constexpr bool kDeferX = (K2 == 8 || K2 == 12);
 #else
     constexpr bool kDeferX = false;
 #endif
@@ -849,9 +901,11 @@ __global__ void EXL3_BOUNDS(kMinBlocksMv<K2>) mv_kernel(const KBatch b) {
             epilogue(sm.out + warp * kCols, J.svh + g * kCols, J.alpha, bias, J.y + warp * J.y_cs + g * kCols);
         return;
     }
-    if (threadIdx.x < kCols)
-        for (int c = 0; c < nc; ++c)
-            J.part[((size_t) c * J.S + sp) * J.n + g * kCols + threadIdx.x] = sm.out[c * kCols + threadIdx.x];
+    {
+        const int half = threadIdx.x >> 7, col = threadIdx.x & 127;
+        for (int c = half; c < nc; c += 2)
+            J.part[((size_t) c * J.S + sp) * J.n + g * kCols + col] = sm.out[c * kCols + col];
+    }
 #if defined(EXL3_SEP_DEV)
     return;   // (mv_reduce_kernel adds them up)
 #endif
@@ -861,13 +915,23 @@ __global__ void EXL3_BOUNDS(kMinBlocksMv<K2>) mv_kernel(const KBatch b) {
     __syncthreads();
     if (!last) return;
     __threadfence();
-    if (threadIdx.x < kCols)
-        for (int c = 0; c < nc; ++c) {
+    {
+        const int half = threadIdx.x >> 7, col = threadIdx.x & 127;
+        for (int c = half; c < nc; c += 2) {
+            const float* p = J.part + (size_t) c * J.S * J.n + g * kCols + col;
             float s = 0.0f;
-            for (int i = 0; i < J.S; ++i)
-                s += *(volatile const float*) &J.part[((size_t) c * J.S + i) * J.n + g * kCols + threadIdx.x];
-            sm.out[c * kCols + threadIdx.x] = s;
+            int i = 0;
+            for (; i + 4 <= J.S; i += 4) {
+                const float v0 = *(volatile const float*) (p + (size_t) (i + 0) * J.n);
+                const float v1 = *(volatile const float*) (p + (size_t) (i + 1) * J.n);
+                const float v2 = *(volatile const float*) (p + (size_t) (i + 2) * J.n);
+                const float v3 = *(volatile const float*) (p + (size_t) (i + 3) * J.n);
+                s = (((s + v0) + v1) + v2) + v3;
+            }
+            for (; i < J.S; ++i) s += *(volatile const float*) (p + (size_t) i * J.n);
+            sm.out[c * kCols + col] = s;
         }
+    }
     __syncthreads();
     if (warp < nc)
         epilogue(sm.out + warp * kCols, J.svh + g * kCols, J.alpha, bias, J.y + warp * J.y_cs + g * kCols);
@@ -1171,11 +1235,13 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_gu_kernel(const KWin a) {
         __syncthreads();
     }
     if (!pair_last(a.cnt_gu + grp * (a.n_ff / kCols) + g, last)) return;
-    if (threadIdx.x < kCols)
-        for (int m = m0; m < m1; ++m) {
-            const size_t row = (size_t) a.grp_ent[m] * a.n_ff + g * kCols + threadIdx.x;
+    {
+        const int half = threadIdx.x >> 7, col = threadIdx.x & 127;
+        for (int m = m0 + half; m < m1; m += 2) {
+            const size_t row = (size_t) a.grp_ent[m] * a.n_ff + g * kCols + col;
             a.h[row] = swiglu(*(volatile const float*) &a.h[row], *(volatile const float*) &a.u[row], a.limit);
         }
+    }
 }
 
 // grid (n_embd / 128, groups at most): group blockIdx.y's down rows for 128 outputs of each entry into its part rows
