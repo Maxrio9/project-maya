@@ -73,8 +73,13 @@ bool rows_attn_on() {   // MAYA_GLM_ROWS_ATTN=1 (off by default)
 }
 }  // namespace
 
-// 8 rows (one a conversation); with MAYA_GLM_MULTI_MTP a group's verify windows, multi_mtp_cap() rows
-int Glm5Model::rows_max() { return multi_mtp_setting() > 0 ? multi_mtp_cap() : 8; }
+// 8 rows (one a conversation); with MAYA_GLM_MULTI_MTP or MAYA_GLM_MULTI_DFLASH a group's verify windows
+int Glm5Model::rows_max() {
+    if (multi_mtp_setting() > 0) return multi_mtp_cap();
+    const char* df = getenv("MAYA_GLM_DFLASH");
+    if (df != nullptr && df[0] != '\0' && multi_dflash_setting() > 0) return multi_dflash_cap();
+    return 8;
+}
 
 int Glm5Model::split_rows_setting() {
     const char* v = getenv("MAYA_GLM_SPLIT_ROWS");
@@ -284,7 +289,7 @@ bool Glm5Model::rows_embed(const RowSeq* rw, const int32_t* tokens, int n, std::
     return true;
 }
 
-bool Glm5Model::rows_layers(RowSeq* rw, int n, std::string& err) {
+bool Glm5Model::rows_layers(RowSeq* rw, int n, std::string& err, float* df_cap) {
     FastState* F = fast_;
     RowsState* S = rows_;
     const Glm5Geometry& g = g_;
@@ -351,6 +356,10 @@ bool Glm5Model::rows_layers(RowSeq* rw, int n, std::string& err) {
             if (il != l0_) std::swap(rw[i].Rc, rw[i].Ro);
         }
         if (batch) gf::hc_rows(hb, n, s);
+        if (df_cap != nullptr && cap_d_ != nullptr && il < (int) cap_k_.size() && cap_k_[(size_t) il] >= 0) {
+            const size_t r_stride = n > 1 ? (size_t) (rw[1].Rc - rw[0].Rc) : 0;
+            dflash_capture_strided(il, rw[0].Rc, r_stride, n, df_cap, s);
+        }
 
         if (Ly.recr) {
             gf::MvJob j[6];

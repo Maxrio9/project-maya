@@ -983,12 +983,18 @@ public:
     // mtpw_draft_take; several groups may be between their front and their commit at once (each conversation in one).
     static int multi_mtp_setting();                       // the drafts a window carries at most (0: off)
     static int multi_mtp_cap();                           // a group's rows at most (MAYA_GLM_MULTI_MTP_ROWS)
+    static int multi_dflash_setting();                    // multi-slot DFlash in --parallel N (default 1 when --dflash)
+    static int multi_dflash_max();                        // max active conversations for multi-slot DFlash (default 4)
+    static int multi_dflash_cap();                        // max rows per verify group in multi-slot DFlash (default 16)
     struct MtpRows;
     MtpRows* mtpw_ = nullptr;
     bool mtpw_alloc(std::string& err);                    // load, every part: before the pool
+    bool mtpw_alloc_dflash(std::string& err);             // load, single GPU --dflash --parallel > 1: before the pool
     bool mtpw_setup(std::string& err);                    // fast_setup, every part: before the pool
     void mtpw_destroy();
     bool mtpw_ok() const;                                 // set up on every part, the NextN block on the last
+    bool mtpw_dflash_ok() const;                          // set up on single GPU with multi-slot DFlash
+    int mtpw_window() const;                              // a window's rows at most (1: off)
     /// The group's rows through every part but the last (nothing waited for).  tokens: every conversation's window
     /// one after another (counts[i] rows each); positions advance by counts[i] there.
     bool mtpw_front(const int* seqs, const int* counts, int n, const int32_t* tokens, std::string& err);
@@ -1006,6 +1012,11 @@ public:
     bool mtpw_draft_queue(const int* seqs, const int* keep, int n, const int32_t* written, const int32_t* last,
                           const int* drafts, std::string& err);
     bool mtpw_draft_take(int32_t* out, std::string& err);   // the drafts, conversation after conversation
+    /// Multi-slot DFlash post-commit: injects each conversation's kept captured features into its KV slot and drafts
+    /// up to nd[i] tokens (stride elements per conversation in `out`, -1 terminated).
+    bool mtpw_dflash_inject_and_draft(const int* seqs, const int* counts, const int* keep, int n, const int32_t* last,
+                                      const int* nd, const uint8_t* valid, float p_min, int stride, int32_t* out,
+                                      std::string& err);
     uint64_t mtpw_steps_ = 0, mtpw_rows_ = 0;              // (statistics: verify steps and rows, every group)
     // MAYA_GLM_MTPW_CREWS=1: the group's rows enqueued by the parts' own workers (the host's serial launch chain,
     // which a row-4 group's round otherwise spends ~80-100 ms on, runs on all the parts at once).  The workers keep
@@ -1021,7 +1032,6 @@ private:
     bool rows_bind_win(const int* seqs, const int* counts, int n, RowSeq* rw, std::string& err);
     bool mtpw_part(const int* seqs, const int* counts, int n, const int32_t* tokens,
                    const maya::kernels::SamplerParams* sps, Glm5Model* prev, bool last, std::string& err);
-    int mtpw_window() const;                              // a window's rows at most (1: off)
     void mtpw_bind(int sq, RowSeq& r) const;
     bool mtpw_cache_rows(const RowSeq& rb, int64_t p0, int n, const float* h, const int32_t* next, float* emb_h,
                          std::string& err);
@@ -1030,7 +1040,7 @@ private:
     bool mtpw_commit_part(const int* seqs, const int* counts, const int* keep, int n, std::string& err);
     bool rows_bind(const int* seqs, int n, RowSeq* rw, std::string& err);
     bool rows_embed(const RowSeq* rw, const int32_t* tokens, int n, std::string& err);
-    bool rows_layers(RowSeq* rw, int n, std::string& err);
+    bool rows_layers(RowSeq* rw, int n, std::string& err, float* df_cap = nullptr);
     bool rows_dsa(int il, RowSeq* rw, int n, std::string& err);   // (rows_layers' parts: a DSA mixer, a MoE FFN)
     bool rows_moe(int il, RowSeq* rw, int n, std::string& err);
     bool rows_head(const RowSeq* rw, const maya::kernels::SamplerParams* sps, int n, std::string& err);
@@ -1107,6 +1117,7 @@ public:
     bool dflash_load(const std::string& path, int dev, std::string& err);
     bool dflash_bind(std::string& err);                    // after the parts loaded: the captures wired
     void dflash_capture(int il, const float* R, int n, int64_t p0, float* scratch, int rows, cudaStream_t s);
+    void dflash_capture_strided(int il, const float* R0, size_t row_stride, int n, float* df_cap, cudaStream_t s);
     /// a layer of this part is one the drafter reads (its token pass then copies rows out: no replayed graph)
     bool dflash_captures_here() const {
         if (cap_d_ == nullptr) return false;
@@ -1115,6 +1126,13 @@ public:
         return false;
     }
     bool dflash_ready() const;
+    void dflash_select_seq(int sq);
+    void dflash_reset_seq(int sq);
+    void dflash_clear_stage();
+    bool dflash_seq_has(int sq, int64_t p) const;
+    bool dflash_inject_seq(int sq, int64_t lo, int64_t hi, std::string& err);
+    bool dflash_draft_seq(int sq, int32_t anchor, int64_t n_past, int n_max, float p_min, std::vector<int32_t>& out,
+                          std::string& err);
     void dflash_reset();
     /// The DFlash decode (Strata's serial speculative loop with a block drafter): each round the drafter's block for
     /// the last token (up to n_max drafts, fewer where the selector's confidence is below p_min; n_max < 0: the

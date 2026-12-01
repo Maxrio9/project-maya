@@ -53,8 +53,20 @@ public:
     size_t bytes() const;                          // device bytes it holds
     int block() const;                             // dflash.block_size: the anchor and up to block - 1 drafts
     int ctx() const;                               // the context positions a draft attends to (its sliding window)
+    int K() const;                                 // number of target layers captured
     const std::vector<int>& target_layers() const; // the trunk layers whose inputs it reads, in its feature order
     std::string describe() const;
+    /// Multi-slot KV rings (MAYA_GLM_MULTI_DFLASH): allocate independent K/V rings for slots 0..n_slots-1.
+    bool ensure_slots(int n_slots, std::string& err);
+    void select_slot(int slot);
+    int cur_slot() const;
+    /// Clear only the shared prompt-capture staging table without touching any slot's KV ring.
+    void clear_stage();
+    /// Whether the currently selected slot holds position `p` in its KV ring.
+    bool has_pos(int64_t p) const;
+    /// Inject `n` consecutive positions [p0, p0 + n) directly from contiguous device features [n][K][E] into the
+    /// currently selected slot's KV ring on stream `s` (used by multi-slot batched verification).
+    bool inject_feat(const float* feat_dev, int64_t p0, int n, cudaStream_t s, std::string& err);
 
     /// The pinned staging the trunk's passes copy their captured rows into: n_embd floats for target layer k of
     /// position p.  staged(p, k) records that the copy was queued (any thread).

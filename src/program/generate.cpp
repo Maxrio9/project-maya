@@ -2601,11 +2601,14 @@ static int glm_pack_generate(const Options& o) {
         std::fprintf(stderr, "glm multi mtp: the running requests verify up to %d drafts each in their batched steps "
                              "(%d rows a group)\n", maya::core::Glm5Model::multi_mtp_setting(),
                      maya::core::Glm5Model::rows_max());
+    const bool dflash_rows = multi && model.mtpw_dflash_ok();
+    const int dflash_max_run = maya::core::Glm5Model::multi_dflash_max();
     static const bool multi_dflash_c1 = env_num("MAYA_GLM_MULTI_DFLASH_C1", 1) != 0;
     if (multi && model.dflash_ready())
         std::fprintf(stderr, "glm dflash: %s with MAYA_GLM_SEQS=%d (without the MTP block, which --dflash leaves unloaded)\n",
-                     multi_dflash_c1 ? "used when 1 conversation is active (MAYA_GLM_MULTI_DFLASH_C1=1); batched rows when 2+ run"
-                                     : "not used (MAYA_GLM_MULTI_DFLASH_C1=0) - the several-conversation scheduler decodes without it",
+                     dflash_rows ? "multi-slot enabled (c=1 decode_dflash, c=2..max batched mtpw DFlash)"
+                                 : (multi_dflash_c1 ? "used when 1 conversation is active (MAYA_GLM_MULTI_DFLASH_C1=1); batched rows when 2+ run"
+                                                    : "not used (MAYA_GLM_MULTI_DFLASH_C1=0) - the several-conversation scheduler decodes without it"),
                      model.seq_count());
     struct Ctx {   // a context's driver-side state while another one is bound (the bound one's is in the globals)
         std::vector<int32_t> snap_tokens;
@@ -2931,12 +2934,17 @@ static int glm_pack_generate(const Options& o) {
         const double t_picks = trace ? std::chrono::duration<double, std::milli>(
                                            std::chrono::steady_clock::now() - t_round0).count() : 0.0;
         std::vector<int> keep((size_t) n, 1), nd((size_t) n, 0);
+        std::vector<uint8_t> df_valid((size_t) n, 0);
         std::vector<int32_t> written, last((size_t) n, -1);
         std::vector<char> ended((size_t) n, 0);
-        const int D = maya::core::Glm5Model::multi_mtp_setting();
+        const int D = dflash_rows
+                          ? std::max(1, std::min(model.mtpw_window() - 1,
+                                                 maya::core::Glm5Model::rows_max() / std::max(1, n) - 1))
+                          : maya::core::Glm5Model::multi_mtp_setting();
         for (int i = 0, row = 0; i < n; row += w.counts[(size_t) i], ++i) {
             Gen& g = *w.g[(size_t) i];
             g.inflight = false;
+            df_valid[(size_t) i] = g.dflash_valid ? 1 : 0;
             std::vector<int32_t> wr;
             keep[(size_t) i] = maya::core::mtp_accept(
                 w.toks.data() + row, picks.data() + row, w.counts[(size_t) i],
@@ -2979,10 +2987,26 @@ static int glm_pack_generate(const Options& o) {
         if (!model.mtpw_commit(w.seqs.data(), w.counts.data(), keep.data(), n, err)) return false;
         const double t_commit = trace ? std::chrono::duration<double, std::milli>(
                                             std::chrono::steady_clock::now() - t_round0).count() : 0.0;
-        if (!model.mtpw_draft_queue(w.seqs.data(), keep.data(), n, written.data(), last.data(), nd.data(), err))
-            return false;
-        if (!wflight.empty() && !win_back(wflight.front())) return false;
-        {
+        if (dflash_rows) {
+            const int stride = std::max(1, D);
+            const float p_min_df = o.spec_min_p_set ? (float) o.spec_min_p : -1.0f;
+            std::vector<int32_t> out((size_t) n * (size_t) stride, -1);
+            if (!model.mtpw_dflash_inject_and_draft(w.seqs.data(), w.counts.data(), keep.data(), n, last.data(),
+                                                    nd.data(), df_valid.data(), p_min_df, stride, out.data(), err))
+                return false;
+            for (int i = 0; i < n; ++i) {
+                Gen& g = *w.g[(size_t) i];
+                if (ended[(size_t) i]) continue;
+                g.dflash_valid = true;
+                for (int j = 0; j < stride && out[(size_t) i * (size_t) stride + (size_t) j] >= 0; ++j)
+                    g.drafts.push_back(out[(size_t) i * (size_t) stride + (size_t) j]);
+                g.draft_at = model.seq_pos(g.ctx);
+                g.draft_tok = g.pending;
+            }
+        } else {
+            if (!model.mtpw_draft_queue(w.seqs.data(), keep.data(), n, written.data(), last.data(), nd.data(), err))
+                return false;
+            if (!wflight.empty() && !win_back(wflight.front())) return false;
             std::vector<int32_t> out((size_t) n * (size_t) std::max(1, D), -1);
             if (!model.mtpw_draft_take(out.data(), err)) return false;
             for (int i = 0; i < n; ++i) {
@@ -3028,7 +3052,7 @@ static int glm_pack_generate(const Options& o) {
         for (auto& gp : gens) {
             Gen& g = *gp;
             if (!g.ready || g.done) continue;
-            if (gens.size() > 1) {
+            if (!dflash_rows && gens.size() > 1) {
                 g.dflash_valid = false;
                 dflash_ctx = -1;
             }
@@ -3201,7 +3225,10 @@ static int glm_pack_generate(const Options& o) {
         }
         gap_failed = false;
         bind_ctx(best);
-        if (model.dflash_ready() && dflash_ctx != best) {
+        if (dflash_rows) {
+            model.dflash_select_seq(best);
+            model.dflash_clear_stage();
+        } else if (model.dflash_ready() && dflash_ctx != best) {
             model.dflash_reset();
             dflash_ctx = best;
             for (auto& gp : gens) gp->dflash_valid = false;
@@ -3302,7 +3329,18 @@ static int glm_pack_generate(const Options& o) {
             return;
         }
         g->ready = true;
-        g->dflash_valid = model.dflash_ready() && dflash_ctx == g->ctx && gens.empty();
+        if (dflash_rows) {
+            const int64_t p_end = model.seq_pos(best);
+            if (!model.dflash_inject_seq(best, 0, p_end, err)) {
+                multi_fail(err);
+                return;
+            }
+            // If load_state restored a cached prefix, its dflash_reset() already cleared stale foreign entries and
+            // prep_prompt captured the newly forwarded tail token(s); allow immediate DFlash drafting.
+            g->dflash_valid = p_end > 0 && model.dflash_seq_has(best, p_end - 1);
+        } else {
+            g->dflash_valid = model.dflash_ready() && dflash_ctx == g->ctx && gens.empty();
+        }
         gens.push_back(std::move(g));
         if (gens.size() > 1 && !resolve_ready()) multi_fail(err);   // the others decode: its first token now
         if (!deferred_pauses.empty() && gens.size() > 1) flush_pauses();   // (its first token taken: the tail is free)
@@ -3359,6 +3397,10 @@ static int glm_pack_generate(const Options& o) {
             model.dflash_ready() && only->dflash_valid) {
             Gen& g = *only;
             bind_ctx(g.ctx);
+            if (dflash_rows) {
+                model.dflash_select_seq(g.ctx);
+                model.dflash_clear_stage();
+            }
             if (g.pending >= 0) {
                 if (!model.forward({g.pending}, lg, err)) {
                     multi_fail(err);
@@ -3405,7 +3447,7 @@ static int glm_pack_generate(const Options& o) {
             }
             if (interrupted) {
                 g.pending = last;
-                g.dflash_valid = false;
+                if (!dflash_rows) g.dflash_valid = false;
             } else {
                 gen_finish(g);
             }
@@ -3518,7 +3560,9 @@ static int glm_pack_generate(const Options& o) {
         static const int mtp_max = (int) env_num("MAYA_GLM_MULTI_MTP_MAX", 4);
         int n_run = 0;
         for (auto& gp : gens) n_run += !gp->done;
-        const bool use_win = mtp_rows && (mtp_max <= 0 || n_run <= mtp_max);
+        const bool use_df_win =
+            dflash_rows && multi_spec && !step_no_spec && n_run >= 2 && (dflash_max_run <= 0 || n_run <= dflash_max_run);
+        const bool use_win = (mtp_rows && (mtp_max <= 0 || n_run <= mtp_max)) || use_df_win;
         if ((use_win && !flight.empty()) || (!use_win && !wflight.empty())) {
             if (!multi_drain()) {
                 multi_fail(err);
@@ -3543,6 +3587,30 @@ static int glm_pack_generate(const Options& o) {
             for (const int gs : sizes) {
                 WinGroup w;
                 for (int j = 0; j < gs && at < rdy.size(); ++j) w.g.push_back(rdy[at++]);
+                if (use_df_win && !w.g.empty()) {
+                    const int n_wg = (int) w.g.size();
+                    const int df_d_max = std::max(1, std::min(model.mtpw_window() - 1,
+                                                              maya::core::Glm5Model::rows_max() / std::max(1, n_wg) - 1));
+                    const float p_min_df = o.spec_min_p_set ? (float) o.spec_min_p : -1.0f;
+                    for (Gen* gp : w.g) {
+                        const int64_t pos = model.seq_pos(gp->ctx);
+                        if (gp->dflash_valid && (gp->draft_at != pos || gp->draft_tok != gp->pending)) {
+                            const int room = (int) std::max<int64_t>(
+                                0, std::min<int64_t>({(int64_t) df_d_max, gp->max_new - gp->produced - 1,
+                                                      model.seq_max_ctx(gp->ctx) - 2 - pos}));
+                            gp->drafts.clear();
+                            if (room > 0) {
+                                if (!model.dflash_draft_seq(gp->ctx, gp->pending, pos, room, p_min_df, gp->drafts,
+                                                            err)) {
+                                    multi_fail(err);
+                                    return;
+                                }
+                            }
+                            gp->draft_at = pos;
+                            gp->draft_tok = gp->pending;
+                        }
+                    }
+                }
                 for (Gen* gp : w.g) {
                     const int64_t pos = model.seq_pos(gp->ctx);
                     const int d = gp->draft_at == pos && gp->draft_tok == gp->pending ? (int) gp->drafts.size() : 0;

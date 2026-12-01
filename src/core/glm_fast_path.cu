@@ -1319,7 +1319,7 @@ bool Glm5Model::fast_setup(std::string& err) {
         // pool takes the card.
         if (glmfast::group_experts_on() && rows_ != nullptr) {
             const bool win_route = glmfast::rows_win_route_on();
-            const int mm = multi_mtp_setting() > 0 ? multi_mtp_cap() : 0;
+            const int mm = mtpw_ != nullptr ? rows_max() : (multi_mtp_setting() > 0 ? multi_mtp_cap() : 0);
             const int R_base = std::min(mm > 0 ? 8 : rows_max(), n_parts_ > 1 ? split_rows_setting() : seq_count());
             const int RT = std::max(R_base, mm);
             const int R = win_route ? std::min<int>(gf::kMaxMvNt, std::max(R_base, mm)) : R_base;

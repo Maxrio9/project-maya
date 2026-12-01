@@ -3914,6 +3914,10 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
             std::fprintf(stderr, "glm dflash: the draft needs the fast path (MAYA_GLM_SLOW is set) - drafting off\n");
         else if (!dflash_load(dflash_path_, dev_, err))
             return false;
+        else if (!seq_.empty() && l0_ == 0 && l1_ == g_.n_layers && n_parts_ == 1 && multi_dflash_setting() > 0 &&
+                 glm_rows_ok(g_.arch)) {
+            if (!dflash_->ensure_slots(seq_count(), err) || !mtpw_alloc_dflash(err)) return false;
+        }
     }
     if (fast_mode_ && !fast_setup(err)) return false;
     reset();

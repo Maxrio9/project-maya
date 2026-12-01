@@ -174,6 +174,19 @@ __global__ void hc_mean_kernel(const float* __restrict__ R, int hc, int E, float
     }
 }
 
+__global__ void hc_mean_strided_kernel(const float* __restrict__ R0, size_t r_stride, int hc, int E,
+                                       float* __restrict__ out0, size_t out_stride) {
+    const int t = blockIdx.x;
+    const float* r = R0 + (size_t) t * r_stride;
+    float* dst = out0 + (size_t) t * out_stride;
+    const float inv = 1.0f / (float) hc;
+    for (int e = threadIdx.x; e < E; e += blockDim.x) {
+        float a = 0.0f;
+        for (int s = 0; s < hc; ++s) a += r[(size_t) s * E + e];
+        dst[e] = a * inv;
+    }
+}
+
 // y = x * rsqrt(mean(x^2) + eps) * w, a row per block
 __global__ void rms_rows_kernel(const float* __restrict__ x, int ldx, const float* __restrict__ w, float eps, int n,
                                 float* __restrict__ y, int ldy) {
@@ -847,6 +860,13 @@ struct GlmDflash::Impl {
     __half *Kr = nullptr, *Vr = nullptr;
     long long* kv_pos = nullptr;
     std::vector<int64_t> kv_pos_h;
+    struct KvSlot {
+        __half *Kr = nullptr, *Vr = nullptr;
+        long long* kv_pos = nullptr;
+        std::vector<int64_t> kv_pos_h;
+    };
+    std::vector<KvSlot> slots;
+    int cur_slot = 0;
     // the trunk's staging (pinned): ring x K x E floats; per slot the position staged and the layers that arrived
     float* stage = nullptr;
     std::mutex mu;
@@ -885,6 +905,7 @@ struct GlmDflash::Impl {
     struct DraftGraph {
         int B = 0, head_type = 0, head_mma = 0;
         const void* head_w = nullptr;
+        const void* Kr = nullptr;
         cudaStream_t s = nullptr;
         cudaGraphExec_t exec[3] = {nullptr, nullptr, nullptr};
     };
@@ -937,6 +958,12 @@ GlmDflash::~GlmDflash() {
     if (d_->Kr) cudaFree(d_->Kr);
     if (d_->Vr) cudaFree(d_->Vr);
     if (d_->kv_pos) cudaFree(d_->kv_pos);
+    for (int i = 0; i < (int) d_->slots.size(); ++i) {
+        if (i == d_->cur_slot) continue;
+        if (d_->slots[(size_t) i].Kr) cudaFree(d_->slots[(size_t) i].Kr);
+        if (d_->slots[(size_t) i].Vr) cudaFree(d_->slots[(size_t) i].Vr);
+        if (d_->slots[(size_t) i].kv_pos) cudaFree(d_->slots[(size_t) i].kv_pos);
+    }
     if (d_->stage) { if (dflash_gpu_stage()) cudaFree(d_->stage); else cudaFreeHost(d_->stage); }
     if (d_->tok_h) cudaFreeHost(d_->tok_h);
     if (d_->conf_h) cudaFreeHost(d_->conf_h);
@@ -984,7 +1011,81 @@ cudaStream_t GlmDflash::stream() {
 }
 int GlmDflash::block() const { return d_->block; }
 int GlmDflash::ctx() const { return d_->window; }
+int GlmDflash::K() const { return d_->K; }
 const std::vector<int>& GlmDflash::target_layers() const { return d_->tl; }
+int GlmDflash::cur_slot() const { return d_->cur_slot; }
+
+bool GlmDflash::ensure_slots(int n_slots, std::string& err) {
+    Impl& m = *d_;
+    if (n_slots <= 1) return true;
+    if (m.slots.empty()) {
+        m.slots.resize(1);
+        m.cur_slot = 0;
+    }
+    if ((int) m.slots.size() >= n_slots) return true;
+    int cur = 0;
+    cudaGetDevice(&cur);
+    if (!ck(cudaSetDevice(m.dev), "set device", err)) return false;
+    const size_t kv_bytes = (size_t) m.n_layer * m.ring * m.n_kv * kHeadDim * sizeof(__half);
+    const size_t pos_bytes = (size_t) m.ring * sizeof(long long);
+    const int old_n = (int) m.slots.size();
+    m.slots.resize((size_t) n_slots);
+    for (int i = old_n; i < n_slots; ++i) {
+        auto& sl = m.slots[(size_t) i];
+        if (!ck(cudaMalloc((void**) &sl.Kr, kv_bytes), "multi-slot Kr", err) ||
+            !ck(cudaMalloc((void**) &sl.Vr, kv_bytes), "multi-slot Vr", err) ||
+            !ck(cudaMalloc((void**) &sl.kv_pos, pos_bytes), "multi-slot kv_pos", err) ||
+            !ck(cudaMemset(sl.kv_pos, 0xff, pos_bytes), "multi-slot kv_pos reset", err)) {
+            cudaSetDevice(cur);
+            return false;
+        }
+        sl.kv_pos_h.assign((size_t) m.ring, -1);
+    }
+    cudaSetDevice(cur);
+    std::fprintf(stderr, "glm dflash: allocated %d multi-slot KV rings (%.0f MB extra on CUDA%d)\n",
+                 n_slots, (double) (n_slots - old_n) * (2.0 * kv_bytes + pos_bytes) / 1048576.0, m.dev);
+    return true;
+}
+
+void GlmDflash::select_slot(int slot) {
+    Impl& m = *d_;
+    if (m.slots.empty() || slot < 0 || slot >= (int) m.slots.size() || slot == m.cur_slot) return;
+    if (m.inj_pending && m.is != nullptr) {
+        int cur = 0;
+        cudaGetDevice(&cur);
+        cudaSetDevice(m.dev);
+        cudaStreamSynchronize(m.is);
+        cudaSetDevice(cur);
+        m.inj_pending = false;
+    }
+    auto& old_sl = m.slots[(size_t) m.cur_slot];
+    old_sl.Kr = m.Kr;
+    old_sl.Vr = m.Vr;
+    old_sl.kv_pos = m.kv_pos;
+    old_sl.kv_pos_h.swap(m.kv_pos_h);
+    auto& new_sl = m.slots[(size_t) slot];
+    m.Kr = new_sl.Kr;
+    m.Vr = new_sl.Vr;
+    m.kv_pos = new_sl.kv_pos;
+    m.kv_pos_h.swap(new_sl.kv_pos_h);
+    new_sl.Kr = nullptr;
+    new_sl.Vr = nullptr;
+    new_sl.kv_pos = nullptr;
+    m.cur_slot = slot;
+}
+
+void GlmDflash::clear_stage() {
+    Impl& m = *d_;
+    std::lock_guard<std::mutex> lk(m.mu);
+    std::fill(m.st_pos.begin(), m.st_pos.end(), (int64_t) -1);
+    std::fill(m.st_mask.begin(), m.st_mask.end(), 0u);
+}
+
+bool GlmDflash::has_pos(int64_t p) const {
+    const Impl& m = *d_;
+    if (p < 0 || m.ring <= 0 || m.kv_pos_h.empty()) return false;
+    return m.kv_pos_h[(size_t) (p % m.ring)] == p;
+}
 size_t GlmDflash::bytes() const {
     const Impl& m = *d_;
     return m.arena_bytes + m.buf_bytes + (size_t) 2 * m.n_layer * m.ring * m.n_kv * kHeadDim * sizeof(__half) +
@@ -1446,6 +1547,55 @@ bool GlmDflash::inject(int64_t lo, int64_t hi, cudaStream_t s, std::string& err)
     return true;
 }
 
+bool GlmDflash::inject_feat(const float* feat_dev, int64_t p0, int n, cudaStream_t s, std::string& err) {
+    Impl& m = *d_;
+    if (n <= 0 || feat_dev == nullptr) return true;
+    const int KE = m.K * m.E, kvd = m.n_kv * kHeadDim;
+    cudaSetDevice(m.dev);
+    if (m.inj_pending && m.is != nullptr) {
+        cudaStreamSynchronize(m.is);
+        m.inj_pending = false;
+    }
+    for (int off = 0; off < n; off += kInjRows) {
+        const int m_n = std::min(kInjRows, n - off);
+        const int64_t pos0 = p0 + off;
+        if (!ck(cudaMemcpyAsync(m.feat, feat_dev + (size_t) off * KE, (size_t) m_n * KE * sizeof(float),
+                                cudaMemcpyDeviceToDevice, s),
+                "inject_feat copy", err))
+            return false;
+        kv_pos_kernel<<<(m_n + 127) / 128, 128, 0, s>>>(pos0, m_n, m.ring, m.kv_pos);
+        gf::quantize_q8_1(m.feat, m.fq, m_n * KE, s);
+        if (!mv_cols({m.fc.w, m.fq, xf_for(m.fc.type, m.feat), m.g, nullptr, 1.0f, m.fc.type, KE, m.E}, m_n, m.q8(KE),
+                     KE, m.E, s)) {
+            err = "glm dflash: fc (inject_feat)";
+            return false;
+        }
+        if (dflash_fused_on() && !dflash_dump_on() && m.E % 256 == 0) {
+            rms_rows_q8_1_kernel<<<m_n, 256, 0, s>>>(m.g, m.E, m.enc_norm, m.eps, m.E, m.gn, m.E, (BlkQ8_1*) m.gq);
+        } else {
+            rms_rows_kernel<<<m_n, 256, 0, s>>>(m.g, m.E, m.enc_norm, m.eps, m.E, m.gn, m.E);
+            gf::quantize_q8_1(m.gn, m.gq, m_n * m.E, s);
+        }
+        for (int il = 0; il < m.n_layer; ++il) {
+            const auto& Ly = m.L[(size_t) il];
+            if (!mv_cols({Ly.k.w, m.gq, xf_for(Ly.k.type, m.gn), m.kc, nullptr, 1.0f, Ly.k.type, m.E, kvd}, m_n,
+                         m.q8(m.E), m.E, kvd, s) ||
+                !mv_cols({Ly.v.w, m.gq, xf_for(Ly.v.type, m.gn), m.vc, nullptr, 1.0f, Ly.v.type, m.E, kvd}, m_n,
+                         m.q8(m.E), m.E, kvd, s)) {
+                err = "glm dflash: context K / V (inject_feat)";
+                return false;
+            }
+            head_norm_rope_kernel<<<dim3(m.n_kv, m_n), kHeadDim / 2, 0, s>>>(m.kc, m.n_kv, Ly.k_norm, m.eps, pos0,
+                                                                             m.rope_base);
+            const size_t lay = (size_t) il * m.ring * kvd;
+            kv_store_kernel<<<m_n, 256, 0, s>>>(m.kc, m.vc, kvd, pos0, m.ring, m.Kr + lay, m.Vr + lay);
+        }
+        for (int i = 0; i < m_n; ++i) m.kv_pos_h[(size_t) ((pos0 + i) % m.ring)] = pos0 + i;
+    }
+    if (!ck(cudaGetLastError(), "inject_feat", err)) return false;
+    return true;
+}
+
 bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_min, const WSlot& head,
                             const uint8_t* emb, int emb_type, cudaStream_t s, std::string& err) {
     Impl& m = *d_;
@@ -1637,19 +1787,20 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
         const int hm = jh.approx ? 1 : 0;
         Impl::DraftGraph* dg = nullptr;
         for (auto& g : m.graphs) {
-            if (g.B == B && g.head_type == head.type && g.head_mma == hm && g.head_w == jh.w && g.s == s) {
+            if (g.B == B && g.head_type == head.type && g.head_mma == hm && g.head_w == jh.w && g.Kr == m.Kr && g.s == s) {
                 dg = &g;
                 break;
             }
         }
         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-        if (dg == nullptr && m.graphs.size() < 16 && cudaStreamIsCapturing(s, &cs) == cudaSuccess &&
+        if (dg == nullptr && m.graphs.size() < 64 && cudaStreamIsCapturing(s, &cs) == cudaSuccess &&
             cs == cudaStreamCaptureStatusNone) {
             Impl::DraftGraph cand{};
             cand.B = B;
             cand.head_type = head.type;
             cand.head_mma = hm;
             cand.head_w = jh.w;
+            cand.Kr = m.Kr;
             cand.s = s;
             const auto capture_seg = [&](auto&& fn, cudaGraphExec_t& out_exec) -> bool {
                 if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
@@ -2148,6 +2299,77 @@ bool Glm5Model::dflash_ready() const { return fast_ != nullptr && cap_d_ != null
 
 void Glm5Model::dflash_reset() {
     if (cap_d_) cap_d_->reset();
+}
+
+void Glm5Model::dflash_select_seq(int sq) {
+    if (cap_d_) cap_d_->select_slot(sq);
+}
+
+void Glm5Model::dflash_reset_seq(int sq) {
+    if (cap_d_) {
+        cap_d_->select_slot(sq);
+        cap_d_->reset(0);
+    }
+}
+
+void Glm5Model::dflash_clear_stage() {
+    if (cap_d_) cap_d_->clear_stage();
+}
+
+bool Glm5Model::dflash_seq_has(int sq, int64_t p) const {
+    if (cap_d_ == nullptr) return false;
+    const int prev = cap_d_->cur_slot();
+    cap_d_->select_slot(sq);
+    const bool ok = cap_d_->has_pos(p);
+    if (prev != sq) cap_d_->select_slot(prev);
+    return ok;
+}
+
+bool Glm5Model::dflash_inject_seq(int sq, int64_t lo, int64_t hi, std::string& err) {
+    if (!dflash_ready()) return true;
+    Glm5Model* tail = this;
+    while (tail->split_next_) tail = tail->split_next_.get();
+    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
+        cudaSetDevice(m->dev_);
+        cudaStreamSynchronize(m->fast_->cs);
+    }
+    cudaSetDevice(tail->dev_);
+    cap_d_->select_slot(sq);
+    cudaStream_t ts = cap_d_->stream() != nullptr ? cap_d_->stream() : tail->fast_->cs;
+    return cap_d_->inject(lo, hi, ts, err);
+}
+
+bool Glm5Model::dflash_draft_seq(int sq, int32_t anchor, int64_t n_past, int n_max, float p_min,
+                                 std::vector<int32_t>& out, std::string& err) {
+    out.clear();
+    if (!dflash_ready() || n_max <= 0) return true;
+    Glm5Model* tail = this;
+    while (tail->split_next_) tail = tail->split_next_.get();
+    GlmDflash& D = *cap_d_;
+    cudaSetDevice(tail->dev_);
+    D.select_slot(sq);
+    const WSlot& head = tail->ws_map_.at("output.weight");
+    static const float def_pm = [] {
+        const char* v = getenv("MAYA_GLM_MULTI_DFLASH_PMIN");
+        return v != nullptr && v[0] != '\0' ? std::clamp((float) std::atof(v), 0.0f, 1.0f) : 0.95f;
+    }();
+    const float pm = p_min >= 0.0f ? p_min : def_pm;
+    cudaStream_t s = tail->fast_->cs;
+    std::vector<int32_t> tmp;
+    if (!D.draft(anchor, n_past, D.block() - 1, pm, head, pack_emb_src_, pack_emb_type_, s, tmp, err)) return false;
+    if ((int) tmp.size() > n_max) tmp.resize((size_t) n_max);
+    out = std::move(tmp);
+    return true;
+}
+
+void Glm5Model::dflash_capture_strided(int il, const float* R0, size_t row_stride, int n, float* df_cap,
+                                       cudaStream_t s) {
+    if (cap_d_ == nullptr || df_cap == nullptr || n <= 0 || il >= (int) cap_k_.size() || cap_k_[(size_t) il] < 0)
+        return;
+    const int k = cap_k_[(size_t) il];
+    const int K = cap_d_->K();
+    const int E = g_.n_embd;
+    hc_mean_strided_kernel<<<n, 256, 0, s>>>(R0, row_stride, g_.hc, E, df_cap + (size_t) k * E, (size_t) K * E);
 }
 
 // The DFlash decode: each round the drafter's block for the last accepted token (up to n_max drafts, or fewer when the
