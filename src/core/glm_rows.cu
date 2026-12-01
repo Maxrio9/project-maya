@@ -719,6 +719,24 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err) {
     const bool lane = (F->cpu_plan != 0ull || F->helper.device() >= 0) && F->cpu_fmt[(size_t) il].n_ff > 0;
     const bool skip_empty = glmfast::skip_empty_on();
     const bool empty = F->all_resident || (skip_empty && F->layer_resident(il));
+    static const bool fetch_overlap_env = [] {
+        const char* v = getenv("MAYA_GLM_WIN_FETCH_OVERLAP");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    static const int fetch_sms_env = [] {
+        const char* v = getenv("MAYA_GLM_WIN_FETCH_SMS");
+        return v != nullptr ? std::max(0, std::atoi(v)) : 24;
+    }();
+    static const bool global_route_on = [] {
+        const char* v = getenv("MAYA_GLM_WIN_ROUTE_GLOBAL");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    static const int pcie_cap_env = [] {
+        const char* v = getenv("MAYA_GLM_WIN_PCIE_CAP");
+        return v != nullptr ? std::atoi(v) : 2;
+    }();
+    bool overlap_fetch = false;
+    bool global_route_now = false;
     gf::MoeDev md = F->md;
     md.pf_src = F->pf_buf[il & 1];
     md.pf_dst = F->pf_buf[il & 1] + 8;
@@ -761,6 +779,9 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err) {
             for (int f = 1; f <= 8; ++f) win_plan |= (unsigned long long) f << (4 * f);
         }
         const bool win_all_cpu_now = lane && (win_plan == 0x876543210ull);
+        overlap_fetch = fetch_overlap_env && !empty && !win_all_cpu_now && W.fetch_s != nullptr &&
+                        W.ev_routed != nullptr && W.ev_fetched != nullptr;
+        global_route_now = global_route_on && lane && win_plan != 0ull && keep > 0 && n > 1;
         int* const scr_eid = (int*) (W.scr + 16);
         gf::MoeRouteWin rw;
         rw.logits = S->rlog;
@@ -797,7 +818,14 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err) {
         gf::moe_route_win(rw, s);
         F->expected += n;
         if (!empty && !win_all_cpu_now) {
-            gf::moe_fetch_win(W.mfetch, W.mplan_ptr, n * 8, Ly.blob, s);
+            if (overlap_fetch) {
+                cudaEventRecord(W.ev_routed, s);
+                cudaStreamWaitEvent(W.fetch_s, W.ev_routed, 0);
+                gf::moe_fetch_win(W.mfetch, W.mplan_ptr, n * 8, Ly.blob, W.fetch_s, fetch_sms_env);
+                cudaEventRecord(W.ev_fetched, W.fetch_s);
+            } else {
+                gf::moe_fetch_win(W.mfetch, W.mplan_ptr, n * 8, Ly.blob, s);
+            }
         }
     } else {
         const float* no_bias[gf::kAhead] = {nullptr, nullptr, nullptr, nullptr};
@@ -840,12 +868,7 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err) {
     mw.n_ff = g.n_ff_exp;
     mw.limit = g.swiglu_exp;
     if (Ly.exl3) {
-        gf::moe_win_group(mw, s, rows_small_on());
         x3::WinArgs xa;
-        xa.grp_ptr = W.grp_ptr;
-        xa.grp_start = W.grp_start;
-        xa.grp_ent = W.grp_ent;
-        xa.n_groups = W.n_groups;
         xa.plan_ptr = W.mplan_ptr;
         xa.plan_w = W.mplan_w;
         xa.cpu_part = W.mcpu_part;
@@ -863,9 +886,54 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err) {
         xa.n_embd = E;
         xa.n_ff = g.n_ff_exp;
         xa.limit = g.swiglu_exp;
-        if (!x3::win_experts(xa, s)) {
-            err = "glm rows: the grouped EXL3 experts";
-            return false;
+        if (overlap_fetch) {
+            gf::MoeWinSplit ms;
+            ms.plan_ptr = W.mplan_ptr;
+            ms.fetch_src = W.mfetch;
+            ms.grp_ptr_res = W.grp_ptr;
+            ms.grp_start_res = W.grp_start;
+            ms.grp_ent_res = W.grp_ent;
+            ms.n_groups_res = W.n_groups;
+            ms.grp_ptr_fet = W.grp_ptr2;
+            ms.grp_start_fet = W.grp_start2;
+            ms.grp_ent_fet = W.grp_ent2;
+            ms.n_groups_fet = W.n_groups2;
+            ms.T = n;
+            ms.k = K;
+            gf::moe_win_group_split(ms, s);
+            xa.grp_ptr = W.grp_ptr;
+            xa.grp_start = W.grp_start;
+            xa.grp_ent = W.grp_ent;
+            xa.n_groups = W.n_groups;
+            xa.max_groups = 0;
+            xa.do_experts = true;
+            xa.do_combine = false;
+            if (!x3::win_experts(xa, s)) {
+                err = "glm rows: the grouped EXL3 resident experts";
+                return false;
+            }
+            cudaStreamWaitEvent(s, W.ev_fetched, 0);
+            xa.grp_ptr = W.grp_ptr2;
+            xa.grp_start = W.grp_start2;
+            xa.grp_ent = W.grp_ent2;
+            xa.n_groups = W.n_groups2;
+            xa.max_groups = (global_route_now && pcie_cap_env > 0) ? pcie_cap_env : 0;
+            xa.do_experts = true;
+            xa.do_combine = true;
+            if (!x3::win_experts(xa, s)) {
+                err = "glm rows: the grouped EXL3 fetched experts";
+                return false;
+            }
+        } else {
+            gf::moe_win_group(mw, s, rows_small_on());
+            xa.grp_ptr = W.grp_ptr;
+            xa.grp_start = W.grp_start;
+            xa.grp_ent = W.grp_ent;
+            xa.n_groups = W.n_groups;
+            if (!x3::win_experts(xa, s)) {
+                err = "glm rows: the grouped EXL3 experts";
+                return false;
+            }
         }
     } else {
         mw.xq = S->xq;
