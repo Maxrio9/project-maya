@@ -88,5 +88,7 @@ bool exl3_cpu_w16();
 void exl3_cpu_band_out(const Exl3Part& m, const float* acc, float xsum, int c0, float* y);
 /// Weighted sum over `ne` expert output vectors (`out[r] = sum_{i < ne} w[i] * dn[i][r]`) in exact `i` order.
 void exl3_cpu_combine_weighted(int n_embd, int ne, const float* w, const float* const* dn, float* out);
+/// Sum `nq` 128-float pieces separated by `stride` floats into `out128` in exact `q = 0..nq-1` order.
+void exl3_cpu_sum_pieces_128(const float* base, size_t stride, int nq, float* out128);
 
 }  // namespace maya::kernels::cpu

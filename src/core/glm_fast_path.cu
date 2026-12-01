@@ -2888,11 +2888,7 @@ void x3_gate_up_block(const X3Rows& R, const maya::kernels::cpu::Exl3Part* pt, i
     namespace kc = maya::kernels::cpu;
     float y[2][128], a[128];
     for (int r = 0; r < 2; ++r) {
-        for (int j = 0; j < 128; ++j) a[j] = 0.0f;
-        for (int q = 0; q < R.E / kX3GuIn; ++q) {
-            const float* aq = R.gu(r, q) + b * 128;
-            for (int j = 0; j < 128; ++j) a[j] += aq[j];
-        }
+        kc::exl3_cpu_sum_pieces_128(R.gu(r, 0) + (size_t) b * 128, (size_t) R.FF, R.E / kX3GuIn, a);
         double xs = 0.0;   // (exl3_cpu_prepare's sum)
         for (int k = 0; k < R.E / 128; ++k) xs += R.xsb(r)[k];
         kc::exl3_cpu_band_out(pt[r], a, (float) xs, b * 128, y[r]);
@@ -2930,11 +2926,7 @@ void x3_down_rows(const X3Rows* R, int n, const maya::kernels::cpu::Exl3Part& pd
 // band b of the down output from its pieces
 void x3_down_block(const X3Rows& R, const maya::kernels::cpu::Exl3Part& pd, int b) {
     float a[128];
-    for (int j = 0; j < 128; ++j) a[j] = 0.0f;
-    for (int q = 0; q < R.FF / kX3DnIn; ++q) {
-        const float* aq = R.dp(q) + b * 128;
-        for (int j = 0; j < 128; ++j) a[j] += aq[j];
-    }
+    maya::kernels::cpu::exl3_cpu_sum_pieces_128(R.dp(0) + (size_t) b * 128, (size_t) R.E, R.FF / kX3DnIn, a);
     float s = 0.0f;
     for (int j = 0; j < R.FF / 128; ++j) s += R.xds()[j];
     maya::kernels::cpu::exl3_cpu_band_out(pd, a, s, b * 128, R.dn() + (size_t) b * 128);
@@ -3619,12 +3611,22 @@ void Glm5Model::win_cpu_merged(int il, int nb, const gf::MoeRequest* const* rq, 
         else run_half(0, *F->win_lane[0]->pool);
         while (done.load(std::memory_order_acquire) == 0) cpu_relax();
     }
-    for (int j = 0; j < nb; ++j) {
-        float* out = ans[j]->part;
-        const float* dn[8];
-        for (int i = 0; i < ne[j]; ++i)
-            dn[i] = Ly.exl3 ? x3_rows(ent[j][i]).dn() : C.dn.data() + (size_t) ent[j][i] * n_embd;
-        maya::kernels::cpu::exl3_cpu_combine_weighted(n_embd, ne[j], w[j], dn, out);
+    if (nb >= 2 && own && F->cpu_pool != nullptr) {
+        F->cpu_pool->run(nb, [&](int j) {
+            float* out = ans[j]->part;
+            const float* dn[8];
+            for (int i = 0; i < ne[j]; ++i)
+                dn[i] = Ly.exl3 ? x3_rows(ent[j][i]).dn() : C.dn.data() + (size_t) ent[j][i] * n_embd;
+            maya::kernels::cpu::exl3_cpu_combine_weighted(n_embd, ne[j], w[j], dn, out);
+        });
+    } else {
+        for (int j = 0; j < nb; ++j) {
+            float* out = ans[j]->part;
+            const float* dn[8];
+            for (int i = 0; i < ne[j]; ++i)
+                dn[i] = Ly.exl3 ? x3_rows(ent[j][i]).dn() : C.dn.data() + (size_t) ent[j][i] * n_embd;
+            maya::kernels::cpu::exl3_cpu_combine_weighted(n_embd, ne[j], w[j], dn, out);
+        }
     }
     std::atomic_thread_fence(std::memory_order_release);
     for (int j = 0; j < nb; ++j) ans[j]->seq = seq[j];

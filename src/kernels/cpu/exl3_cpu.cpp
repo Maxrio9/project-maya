@@ -1759,6 +1759,21 @@ static void combine_weighted_avx512(int n_embd, int ne, const float* w, const fl
         out[r] = m;
     }
 }
+
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((target("avx512f,avx512bw"), optimize("fp-contract=off")))
+#else
+__attribute__((target("avx512f,avx512bw")))
+#endif
+static void sum_pieces_128_avx512(const float* base, size_t stride, int nq, float* out128) {
+    __m512 a[8];
+    for (int k = 0; k < 8; ++k) a[k] = _mm512_setzero_ps();
+    for (int q = 0; q < nq; ++q) {
+        const float* p = base + (size_t) q * stride;
+        for (int k = 0; k < 8; ++k) a[k] = _mm512_add_ps(a[k], _mm512_loadu_ps(p + 16 * k));
+    }
+    for (int k = 0; k < 8; ++k) _mm512_storeu_ps(out128 + 16 * k, a[k]);
+}
 #endif
 
 void exl3_cpu_combine_weighted(int n_embd, int ne, const float* w, const float* const* dn, float* out) {
@@ -1772,6 +1787,20 @@ void exl3_cpu_combine_weighted(int n_embd, int ne, const float* w, const float* 
         float m = 0.0f;
         for (int i = 0; i < ne; ++i) m += w[i] * dn[i][r];
         out[r] = m;
+    }
+}
+
+void exl3_cpu_sum_pieces_128(const float* base, size_t stride, int nq, float* out128) {
+#if defined(EXL3_X86)
+    if (exl3_cpu_tier() >= 2) {
+        sum_pieces_128_avx512(base, stride, nq, out128);
+        return;
+    }
+#endif
+    for (int j = 0; j < 128; ++j) out128[j] = 0.0f;
+    for (int q = 0; q < nq; ++q) {
+        const float* p = base + (size_t) q * stride;
+        for (int j = 0; j < 128; ++j) out128[j] += p[j];
     }
 }
 
