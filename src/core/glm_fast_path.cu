@@ -2964,25 +2964,28 @@ void x3_jobs(glmfast::Workers& pool, int n, int E, int FF, const GP& gu_prep, co
     const int CD = std::max(1, std::min({kRuns, DB, x3_oversub > 0 ? (x3_oversub * T + cd_den - 1) / cd_den : T / cd_den}));
     // run c of C over B bands holds the bands [B c / C, B (c + 1) / C); band k is in run ((k + 1) C - 1) / B
     const auto run_of = [](int k, int C, int B) { return (int) (((int64_t) (k + 1) * C - 1) / B); };
-    // the counters (a run's finished pieces) and flags (a piece's input prepared): the caller's, reused call to call
-    static thread_local std::unique_ptr<std::atomic<int>[]> flags;
+    // the counters (a run's finished pieces) and flags (a piece's input prepared): caller-owned, cache-line padded
+    struct alignas(64) PadAtomic {
+        std::atomic<int> v;
+    };
+    static thread_local std::unique_ptr<PadAtomic[]> flags;
     static thread_local size_t n_flags = 0;
     const size_t per = (size_t) (CG + CD + 2 * GQ + DQ), need = (size_t) n * per;
     if (n_flags < need) {
-        flags.reset(new std::atomic<int>[need]);
+        flags.reset(new PadAtomic[need]);
         n_flags = need;
     }
-    for (size_t k = 0; k < need; ++k) flags[k].store(0, std::memory_order_relaxed);
-    std::atomic<int>* const fl = flags.get();
-    const auto c_gu = [&](int i, int c) -> std::atomic<int>& { return fl[(size_t) i * per + c]; };
-    const auto c_dn = [&](int i, int c) -> std::atomic<int>& { return fl[(size_t) i * per + CG + c]; };
-    const auto f_gu = [&](int i, int r, int q) -> std::atomic<int>& { return fl[(size_t) i * per + CG + CD + r * GQ + q]; };
-    const auto f_dn = [&](int i, int q) -> std::atomic<int>& { return fl[(size_t) i * per + CG + CD + 2 * GQ + q]; };
+    for (size_t k = 0; k < need; ++k) flags[k].v.store(0, std::memory_order_relaxed);
+    PadAtomic* const fl = flags.get();
+    const auto c_gu = [&](int i, int c) -> std::atomic<int>& { return fl[(size_t) i * per + c].v; };
+    const auto c_dn = [&](int i, int c) -> std::atomic<int>& { return fl[(size_t) i * per + CG + c].v; };
+    const auto f_gu = [&](int i, int r, int q) -> std::atomic<int>& { return fl[(size_t) i * per + CG + CD + r * GQ + q].v; };
+    const auto f_dn = [&](int i, int q) -> std::atomic<int>& { return fl[(size_t) i * per + CG + CD + 2 * GQ + q].v; };
     const auto spin = [](const std::atomic<int>& v, int want) {
         while (v.load(std::memory_order_acquire) < want) glmfast::cpu_relax();
     };
     const int a = n * 2 * GQ * CG, b = a + n * DQ * CD;
-    pool.run(b + n * DB, [&](int job) {
+    pool.run(b, [&](int job) {
         if (job < a) {
             const int c = x3_oversub > 0 ? (job / (2 * GQ) % CG) : (job % CG);
             const int q = x3_oversub > 0 ? (job % GQ) : (job / CG % GQ);
@@ -2996,7 +2999,7 @@ void x3_jobs(glmfast::Workers& pool, int n, int E, int FF, const GP& gu_prep, co
             }
             gu_rows(i, r, q, 128 * (GB * c / CG), 128 * (GB * (c + 1) / CG));
             c_gu(i, c).fetch_add(1, std::memory_order_release);
-        } else if (job < b) {
+        } else {
             const int j2 = job - a;
             const int c = x3_oversub > 0 ? (j2 / DQ % CD) : (j2 % CD);
             const int q = x3_oversub > 0 ? (j2 % DQ) : (j2 / CD % DQ);
@@ -3009,12 +3012,11 @@ void x3_jobs(glmfast::Workers& pool, int n, int E, int FF, const GP& gu_prep, co
             } else {
                 spin(f_dn(i, q), 1);
             }
-            dn_rows(i, q, 128 * (DB * c / CD), 128 * (DB * (c + 1) / CD));
-            c_dn(i, c).fetch_add(1, std::memory_order_release);
-        } else {
-            const int i = (job - b) / DB, k = (job - b) % DB;
-            spin(c_dn(i, run_of(k, CD, DB)), DQ);
-            out(i, k);
+            const int k0 = DB * c / CD, k1 = DB * (c + 1) / CD;
+            dn_rows(i, q, 128 * k0, 128 * k1);
+            if (c_dn(i, c).fetch_add(1, std::memory_order_acq_rel) + 1 == DQ) {
+                for (int k = k0; k < k1; ++k) out(i, k);
+            }
         }
     });
 }

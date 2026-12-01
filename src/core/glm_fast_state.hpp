@@ -282,15 +282,20 @@ private:
         return p;
     }
     void work(uint64_t g) {
+        int ran = 0;
+        const int n = total_.load(std::memory_order_acquire);
+        const auto* fn = fn_;
         for (;;) {
             uint64_t t = ticket_.load(std::memory_order_acquire);
-            if ((t >> 32) != g) return;
-            const int n = total_.load(std::memory_order_acquire);
-            if ((int) (t & 0xffffffffu) >= n) return;
-            if (!ticket_.compare_exchange_weak(t, t + 1, std::memory_order_acq_rel)) continue;
-            (*fn_)((int) (t & 0xffffffffu));
-            done_.fetch_add(1, std::memory_order_acq_rel);
+            if ((t >> 32) != g) break;
+            const int idx = (int) (t & 0xffffffffu);
+            if (idx >= n) break;
+            if (!ticket_.compare_exchange_weak(t, t + 1, std::memory_order_acq_rel, std::memory_order_acquire))
+                continue;
+            (*fn)(idx);
+            ++ran;
         }
+        if (ran > 0) done_.fetch_add(ran, std::memory_order_release);
     }
     void loop(int id) {
         uint64_t seen = gen_.load();
@@ -421,10 +426,13 @@ private:
     std::vector<std::thread> th_;
     std::mutex mu_, run_mu_;
     std::condition_variable cv_, idle_cv_;
+    alignas(64) std::atomic<uint64_t> gen_{0};
     const std::function<void(int)>* volatile fn_ = nullptr;
-    std::atomic<int> total_{0}, done_{0}, sleeping_{0}, active_;
-    std::atomic<uint64_t> ticket_{0}, gen_{0};
+    std::atomic<int> total_{0}, active_;
     std::atomic<bool> quit_{false};
+    alignas(64) std::atomic<uint64_t> ticket_{0};
+    alignas(64) std::atomic<int> done_{0};
+    alignas(64) std::atomic<int> sleeping_{0};
     const bool concurrent_;
     Slot slots_[kSlots];
     std::atomic<uint64_t> epoch_{0};
