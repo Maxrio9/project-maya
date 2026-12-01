@@ -342,26 +342,9 @@ EXL3_AVX512_VBMI2 static void rows_k8_n1_ks(const uint32_t* row, size_t row_word
 #undef EXL3_K8_N1_STEP2
 }
 
-template <int N>
-EXL3_AVX512_VBMI2 void rows_avx512_k8(const Exl3Part& m, const float* const* xh, int ks0, int ks1, int t0, int t1,
-                                      float* const* acc) {
-    if constexpr (N == 1) {
-        const int ld = m.n / 16;
-        const size_t row_words = (size_t) ld * 32;
-        const int span = t1 - t0;
-        if (ks0 >= ks1) {
-            for (int c = 16 * t0; c < 16 * t1; c += 16) _mm512_storeu_ps(acc[0] + c, _mm512_setzero_ps());
-            return;
-        }
-        const uint32_t* row = m.trellis + (size_t) ks0 * row_words;
-        rows_k8_n1_ks<true>(row, row_words, span, ld, xh[0] + ks0 * 16, t0, t1, acc[0]);
-        row += row_words;
-        for (int ks = ks0 + 1; ks < ks1; ++ks, row += row_words)
-            rows_k8_n1_ks<false>(row, row_words, span, ld, xh[0] + ks * 16, t0, t1, acc[0]);
-        return;
-    }
-    const int ld = m.n / 16;
-    const size_t row_words = (size_t) ld * 32;
+template <int N, bool FirstKs>
+EXL3_AVX512_VBMI2 static void rows_k8_n_ks(const uint32_t* row, size_t row_words, int span, int ld, const float* xkp,
+                                           int t0, int t1, float* const* acc) {
     const __m512i mult = _mm512_set1_epi32((int) kMul1);
     const __m512i ones = _mm512_set1_epi8(1);
     const __m512i low16 = _mm512_set1_epi32(0xffff);
@@ -369,11 +352,7 @@ EXL3_AVX512_VBMI2 void rows_avx512_k8(const Exl3Part& m, const float* const* xh,
     const __m512i sr0 = _mm512_setr_epi32(28, 28, 28, 28, 28, 28, 28, 28, 12, 12, 12, 12, 12, 12, 12, 12);
     const __m512i sr1 = _mm512_setr_epi32(24, 24, 24, 24, 24, 24, 24, 24, 8, 8, 8, 8, 8, 8, 8, 8);
     const __m512i sr2 = _mm512_setr_epi32(20, 20, 20, 20, 20, 20, 20, 20, 4, 4, 4, 4, 4, 4, 4, 4);
-    for (int i = 0; i < N; ++i)
-        for (int c = 16 * t0; c < 16 * t1; c += 16) _mm512_storeu_ps(acc[i] + c, _mm512_setzero_ps());
-    const int span = t1 - t0;
-    const uint32_t* row = m.trellis + (size_t) ks0 * row_words;
-    alignas(64) float xk[16][N];
+    asm volatile("" : "+r"(xkp) : : "memory");
 #define EXL3_K8_STEP1(st, r) do { \
         const __m512 _f = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(z, _mm512_mullo_epi32((st), mult), ones)); \
         const float* _xr = xkp + (r) * N; \
@@ -389,163 +368,199 @@ EXL3_AVX512_VBMI2 void rows_avx512_k8(const Exl3Part& m, const float* const* xh,
             aB[_i] = _mm512_fmadd_ps(_fB, _xv, aB[_i]); \
         } \
     } while (0)
-    for (int ks = ks0; ks < ks1; ++ks, row += row_words) {
-        for (int r = 0; r < 16; ++r)
-            for (int i = 0; i < N; ++i) xk[r][i] = xh[i][ks * 16 + r];
-        const float* xkp = &xk[0][0];
-        if constexpr (N >= 2) {
-            asm volatile("" : "+r"(xkp) : : "memory");
-        }
-        int t = t0;
-        if constexpr (N == 1 || N == 2) {
-            for (; t + 1 < t1; t += 2) {
-                const uint32_t* wA = row + (size_t) t * 32;
-                const uint32_t* wB = wA + 32;
-                const uint32_t* pf = t + 16 < t1 || span == ld ? wA + 16 * 32
-                                                               : row + row_words + (size_t) (t + 16 - span) * 32;
-                _mm_prefetch((const char*) pf, _MM_HINT_T0);
-                _mm_prefetch((const char*) pf + 64, _MM_HINT_T0);
-                _mm_prefetch((const char*) pf + 128, _MM_HINT_T0);
-                _mm_prefetch((const char*) pf + 192, _MM_HINT_T0);
-                __m512 aA[N], aB[N];
+    int t = t0;
+    if constexpr (N == 1 || N == 2) {
+        for (; t + 1 < t1; t += 2) {
+            const uint32_t* wA = row + (size_t) t * 32;
+            const uint32_t* wB = wA + 32;
+            const uint32_t* pf = t + 16 < t1 || span == ld ? wA + 16 * 32
+                                                           : row + row_words + (size_t) (t + 16 - span) * 32;
+            _mm_prefetch((const char*) pf, _MM_HINT_T0);
+            _mm_prefetch((const char*) pf + 64, _MM_HINT_T0);
+            _mm_prefetch((const char*) pf + 128, _MM_HINT_T0);
+            _mm_prefetch((const char*) pf + 192, _MM_HINT_T0);
+            __m512 aA[N], aB[N];
+            if constexpr (FirstKs) {
+                for (int i = 0; i < N; ++i) {
+                    aA[i] = _mm512_setzero_ps();
+                    aB[i] = _mm512_setzero_ps();
+                }
+            } else {
                 for (int i = 0; i < N; ++i) {
                     aA[i] = _mm512_loadu_ps(acc[i] + t * 16);
                     aB[i] = _mm512_loadu_ps(acc[i] + (t + 1) * 16);
                 }
-                const __m512i pA0 = _mm512_loadu_si512(wA), pA1 = _mm512_loadu_si512(wA + 16);
-                const __m512i pB0 = _mm512_loadu_si512(wB), pB1 = _mm512_loadu_si512(wB + 16);
-                const __m512i ix0 = _mm512_load_si512(kIx0);
-                const __m512i ix1 = _mm512_load_si512(kIx1);
-                const __m512i ix2 = _mm512_load_si512(kIx2);
-                const __m512i ix3 = _mm512_load_si512(kIx3);
-                const __m512i ixr = _mm512_load_si512(kIxr);
-                const __m512i A0 = _mm512_permutex2var_epi32(pA0, ix0, pA1);
-                const __m512i B0 = _mm512_permutex2var_epi32(pB0, ix0, pB1);
-                const __m512i A1 = _mm512_permutex2var_epi32(pA0, ix1, pA1);
-                const __m512i B1 = _mm512_permutex2var_epi32(pB0, ix1, pB1);
-                const __m512i A2 = _mm512_permutex2var_epi32(pA0, ix2, pA1);
-                const __m512i B2 = _mm512_permutex2var_epi32(pB0, ix2, pB1);
-                const __m512i A3 = _mm512_permutex2var_epi32(pA0, ix3, pA1);
-                const __m512i B3 = _mm512_permutex2var_epi32(pB0, ix3, pB1);
-                const __m512i Aa0 = _mm512_mask_blend_epi32(0x00FFu, A0, _mm512_permutexvar_epi32(ixr, A3));
-                const __m512i Ba0 = _mm512_mask_blend_epi32(0x00FFu, B0, _mm512_permutexvar_epi32(ixr, B3));
-                EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A0, Aa0, sr0), low16),
-                              _mm512_and_si512(_mm512_shrdv_epi32(B0, Ba0, sr0), low16), 0);
-                EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A0, Aa0, sr1), low16),
-                              _mm512_and_si512(_mm512_shrdv_epi32(B0, Ba0, sr1), low16), 1);
-                {
-                    const __m512i Aa1 = _mm512_mask_blend_epi32(0x00FFu, A1, A0);
-                    const __m512i Ba1 = _mm512_mask_blend_epi32(0x00FFu, B1, B0);
-                    EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A1, Aa1, sr0), low16),
-                                  _mm512_and_si512(_mm512_shrdv_epi32(B1, Ba1, sr0), low16), 2);
-                    EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A1, Aa1, sr1), low16),
-                                  _mm512_and_si512(_mm512_shrdv_epi32(B1, Ba1, sr1), low16), 3);
-                }
-                {
-                    const __m512i Aa2 = _mm512_mask_blend_epi32(0x00FFu, A2, A1);
-                    const __m512i Ba2 = _mm512_mask_blend_epi32(0x00FFu, B2, B1);
-                    EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A2, Aa2, sr0), low16),
-                                  _mm512_and_si512(_mm512_shrdv_epi32(B2, Ba2, sr0), low16), 4);
-                    EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A2, Aa2, sr1), low16),
-                                  _mm512_and_si512(_mm512_shrdv_epi32(B2, Ba2, sr1), low16), 5);
-                }
-                {
-                    const __m512i Aa3 = _mm512_mask_blend_epi32(0x00FFu, A3, A2);
-                    const __m512i Ba3 = _mm512_mask_blend_epi32(0x00FFu, B3, B2);
-                    EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A3, Aa3, sr0), low16),
-                                  _mm512_and_si512(_mm512_shrdv_epi32(B3, Ba3, sr0), low16), 6);
-                    EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A3, Aa3, sr1), low16),
-                                  _mm512_and_si512(_mm512_shrdv_epi32(B3, Ba3, sr1), low16), 7);
-                }
-                EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A0, Aa0, sr2), low16),
-                              _mm512_and_si512(_mm512_shrdv_epi32(B0, Ba0, sr2), low16), 8);
-                EXL3_K8_STEP2(_mm512_and_si512(_mm512_mask_srli_epi32(A0, 0x00FFu, A0, 16), low16),
-                              _mm512_and_si512(_mm512_mask_srli_epi32(B0, 0x00FFu, B0, 16), low16), 9);
-                {
-                    const __m512i Aa1 = _mm512_mask_blend_epi32(0x00FFu, A1, A0);
-                    const __m512i Ba1 = _mm512_mask_blend_epi32(0x00FFu, B1, B0);
-                    EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A1, Aa1, sr2), low16),
-                                  _mm512_and_si512(_mm512_shrdv_epi32(B1, Ba1, sr2), low16), 10);
-                    EXL3_K8_STEP2(_mm512_and_si512(_mm512_mask_srli_epi32(A1, 0x00FFu, A1, 16), low16),
-                                  _mm512_and_si512(_mm512_mask_srli_epi32(B1, 0x00FFu, B1, 16), low16), 11);
-                }
-                {
-                    const __m512i Aa2 = _mm512_mask_blend_epi32(0x00FFu, A2, A1);
-                    const __m512i Ba2 = _mm512_mask_blend_epi32(0x00FFu, B2, B1);
-                    EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A2, Aa2, sr2), low16),
-                                  _mm512_and_si512(_mm512_shrdv_epi32(B2, Ba2, sr2), low16), 12);
-                    EXL3_K8_STEP2(_mm512_and_si512(_mm512_mask_srli_epi32(A2, 0x00FFu, A2, 16), low16),
-                                  _mm512_and_si512(_mm512_mask_srli_epi32(B2, 0x00FFu, B2, 16), low16), 13);
-                }
-                {
-                    const __m512i Aa3 = _mm512_mask_blend_epi32(0x00FFu, A3, A2);
-                    const __m512i Ba3 = _mm512_mask_blend_epi32(0x00FFu, B3, B2);
-                    EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A3, Aa3, sr2), low16),
-                                  _mm512_and_si512(_mm512_shrdv_epi32(B3, Ba3, sr2), low16), 14);
-                    EXL3_K8_STEP2(_mm512_and_si512(_mm512_mask_srli_epi32(A3, 0x00FFu, A3, 16), low16),
-                                  _mm512_and_si512(_mm512_mask_srli_epi32(B3, 0x00FFu, B3, 16), low16), 15);
-                }
-                for (int i = 0; i < N; ++i) {
-                    _mm512_storeu_ps(acc[i] + t * 16, aA[i]);
-                    _mm512_storeu_ps(acc[i] + (t + 1) * 16, aB[i]);
-                }
+            }
+            const __m512i pA0 = _mm512_loadu_si512(wA), pA1 = _mm512_loadu_si512(wA + 16);
+            const __m512i pB0 = _mm512_loadu_si512(wB), pB1 = _mm512_loadu_si512(wB + 16);
+            const __m512i ix0 = _mm512_load_si512(kIx0);
+            const __m512i ix1 = _mm512_load_si512(kIx1);
+            const __m512i ix2 = _mm512_load_si512(kIx2);
+            const __m512i ix3 = _mm512_load_si512(kIx3);
+            const __m512i ixr = _mm512_load_si512(kIxr);
+            const __m512i A0 = _mm512_permutex2var_epi32(pA0, ix0, pA1);
+            const __m512i B0 = _mm512_permutex2var_epi32(pB0, ix0, pB1);
+            const __m512i A1 = _mm512_permutex2var_epi32(pA0, ix1, pA1);
+            const __m512i B1 = _mm512_permutex2var_epi32(pB0, ix1, pB1);
+            const __m512i A2 = _mm512_permutex2var_epi32(pA0, ix2, pA1);
+            const __m512i B2 = _mm512_permutex2var_epi32(pB0, ix2, pB1);
+            const __m512i A3 = _mm512_permutex2var_epi32(pA0, ix3, pA1);
+            const __m512i B3 = _mm512_permutex2var_epi32(pB0, ix3, pB1);
+            const __m512i Aa0 = _mm512_mask_blend_epi32(0x00FFu, A0, _mm512_permutexvar_epi32(ixr, A3));
+            const __m512i Ba0 = _mm512_mask_blend_epi32(0x00FFu, B0, _mm512_permutexvar_epi32(ixr, B3));
+            EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A0, Aa0, sr0), low16),
+                          _mm512_and_si512(_mm512_shrdv_epi32(B0, Ba0, sr0), low16), 0);
+            EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A0, Aa0, sr1), low16),
+                          _mm512_and_si512(_mm512_shrdv_epi32(B0, Ba0, sr1), low16), 1);
+            {
+                const __m512i Aa1 = _mm512_mask_blend_epi32(0x00FFu, A1, A0);
+                const __m512i Ba1 = _mm512_mask_blend_epi32(0x00FFu, B1, B0);
+                EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A1, Aa1, sr0), low16),
+                              _mm512_and_si512(_mm512_shrdv_epi32(B1, Ba1, sr0), low16), 2);
+                EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A1, Aa1, sr1), low16),
+                              _mm512_and_si512(_mm512_shrdv_epi32(B1, Ba1, sr1), low16), 3);
+            }
+            {
+                const __m512i Aa2 = _mm512_mask_blend_epi32(0x00FFu, A2, A1);
+                const __m512i Ba2 = _mm512_mask_blend_epi32(0x00FFu, B2, B1);
+                EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A2, Aa2, sr0), low16),
+                              _mm512_and_si512(_mm512_shrdv_epi32(B2, Ba2, sr0), low16), 4);
+                EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A2, Aa2, sr1), low16),
+                              _mm512_and_si512(_mm512_shrdv_epi32(B2, Ba2, sr1), low16), 5);
+            }
+            {
+                const __m512i Aa3 = _mm512_mask_blend_epi32(0x00FFu, A3, A2);
+                const __m512i Ba3 = _mm512_mask_blend_epi32(0x00FFu, B3, B2);
+                EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A3, Aa3, sr0), low16),
+                              _mm512_and_si512(_mm512_shrdv_epi32(B3, Ba3, sr0), low16), 6);
+                EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A3, Aa3, sr1), low16),
+                              _mm512_and_si512(_mm512_shrdv_epi32(B3, Ba3, sr1), low16), 7);
+            }
+            EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A0, Aa0, sr2), low16),
+                          _mm512_and_si512(_mm512_shrdv_epi32(B0, Ba0, sr2), low16), 8);
+            EXL3_K8_STEP2(_mm512_and_si512(_mm512_mask_srli_epi32(A0, 0x00FFu, A0, 16), low16),
+                          _mm512_and_si512(_mm512_mask_srli_epi32(B0, 0x00FFu, B0, 16), low16), 9);
+            {
+                const __m512i Aa1 = _mm512_mask_blend_epi32(0x00FFu, A1, A0);
+                const __m512i Ba1 = _mm512_mask_blend_epi32(0x00FFu, B1, B0);
+                EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A1, Aa1, sr2), low16),
+                              _mm512_and_si512(_mm512_shrdv_epi32(B1, Ba1, sr2), low16), 10);
+                EXL3_K8_STEP2(_mm512_and_si512(_mm512_mask_srli_epi32(A1, 0x00FFu, A1, 16), low16),
+                              _mm512_and_si512(_mm512_mask_srli_epi32(B1, 0x00FFu, B1, 16), low16), 11);
+            }
+            {
+                const __m512i Aa2 = _mm512_mask_blend_epi32(0x00FFu, A2, A1);
+                const __m512i Ba2 = _mm512_mask_blend_epi32(0x00FFu, B2, B1);
+                EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A2, Aa2, sr2), low16),
+                              _mm512_and_si512(_mm512_shrdv_epi32(B2, Ba2, sr2), low16), 12);
+                EXL3_K8_STEP2(_mm512_and_si512(_mm512_mask_srli_epi32(A2, 0x00FFu, A2, 16), low16),
+                              _mm512_and_si512(_mm512_mask_srli_epi32(B2, 0x00FFu, B2, 16), low16), 13);
+            }
+            {
+                const __m512i Aa3 = _mm512_mask_blend_epi32(0x00FFu, A3, A2);
+                const __m512i Ba3 = _mm512_mask_blend_epi32(0x00FFu, B3, B2);
+                EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A3, Aa3, sr2), low16),
+                              _mm512_and_si512(_mm512_shrdv_epi32(B3, Ba3, sr2), low16), 14);
+                EXL3_K8_STEP2(_mm512_and_si512(_mm512_mask_srli_epi32(A3, 0x00FFu, A3, 16), low16),
+                              _mm512_and_si512(_mm512_mask_srli_epi32(B3, 0x00FFu, B3, 16), low16), 15);
+            }
+            for (int i = 0; i < N; ++i) {
+                _mm512_storeu_ps(acc[i] + t * 16, aA[i]);
+                _mm512_storeu_ps(acc[i] + (t + 1) * 16, aB[i]);
             }
         }
-        for (; t < t1; ++t) {
-            const uint32_t* w = row + (size_t) t * 32;
-            const uint32_t* pf = t + 16 < t1 || span == ld ? w + 16 * 32
-                                                           : row + row_words + (size_t) (t + 16 - span) * 32;
-            _mm_prefetch((const char*) pf, _MM_HINT_T0);
-            _mm_prefetch((const char*) pf + 64, _MM_HINT_T0);
-            const __m512i p0 = _mm512_loadu_si512(w), p1 = _mm512_loadu_si512(w + 16);
-            const __m512i w0 = _mm512_permutex2var_epi32(p0, _mm512_load_si512(kIx0), p1);
-            const __m512i w1 = _mm512_permutex2var_epi32(p0, _mm512_load_si512(kIx1), p1);
-            const __m512i w2 = _mm512_permutex2var_epi32(p0, _mm512_load_si512(kIx2), p1);
-            const __m512i w3 = _mm512_permutex2var_epi32(p0, _mm512_load_si512(kIx3), p1);
-            const __m512i wa0 = _mm512_mask_blend_epi32(0x00FFu, w0, _mm512_permutexvar_epi32(_mm512_load_si512(kIxr), w3));
-            __m512 a[N];
+    }
+    for (; t < t1; ++t) {
+        const uint32_t* w = row + (size_t) t * 32;
+        const uint32_t* pf = t + 16 < t1 || span == ld ? w + 16 * 32
+                                                       : row + row_words + (size_t) (t + 16 - span) * 32;
+        _mm_prefetch((const char*) pf, _MM_HINT_T0);
+        _mm_prefetch((const char*) pf + 64, _MM_HINT_T0);
+        const __m512i p0 = _mm512_loadu_si512(w), p1 = _mm512_loadu_si512(w + 16);
+        const __m512i w0 = _mm512_permutex2var_epi32(p0, _mm512_load_si512(kIx0), p1);
+        const __m512i w1 = _mm512_permutex2var_epi32(p0, _mm512_load_si512(kIx1), p1);
+        const __m512i w2 = _mm512_permutex2var_epi32(p0, _mm512_load_si512(kIx2), p1);
+        const __m512i w3 = _mm512_permutex2var_epi32(p0, _mm512_load_si512(kIx3), p1);
+        const __m512i wa0 = _mm512_mask_blend_epi32(0x00FFu, w0, _mm512_permutexvar_epi32(_mm512_load_si512(kIxr), w3));
+        __m512 a[N];
+        if constexpr (FirstKs) {
+#pragma GCC unroll 8
+            for (int i = 0; i < N; ++i) a[i] = _mm512_setzero_ps();
+        } else {
 #pragma GCC unroll 8
             for (int i = 0; i < N; ++i) a[i] = _mm512_loadu_ps(acc[i] + t * 16);
-            EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w0, wa0, sr0), low16), 0);
-            EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w0, wa0, sr1), low16), 1);
-            {
-                const __m512i wa1 = _mm512_mask_blend_epi32(0x00FFu, w1, w0);
-                EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w1, wa1, sr0), low16), 2);
-                EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w1, wa1, sr1), low16), 3);
-            }
-            {
-                const __m512i wa2 = _mm512_mask_blend_epi32(0x00FFu, w2, w1);
-                EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w2, wa2, sr0), low16), 4);
-                EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w2, wa2, sr1), low16), 5);
-            }
-            {
-                const __m512i wa3 = _mm512_mask_blend_epi32(0x00FFu, w3, w2);
-                EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w3, wa3, sr0), low16), 6);
-                EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w3, wa3, sr1), low16), 7);
-            }
-            EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w0, wa0, sr2), low16), 8);
-            EXL3_K8_STEP1(_mm512_and_si512(_mm512_mask_srli_epi32(w0, 0x00FFu, w0, 16), low16), 9);
-            {
-                const __m512i wa1 = _mm512_mask_blend_epi32(0x00FFu, w1, w0);
-                EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w1, wa1, sr2), low16), 10);
-                EXL3_K8_STEP1(_mm512_and_si512(_mm512_mask_srli_epi32(w1, 0x00FFu, w1, 16), low16), 11);
-            }
-            {
-                const __m512i wa2 = _mm512_mask_blend_epi32(0x00FFu, w2, w1);
-                EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w2, wa2, sr2), low16), 12);
-                EXL3_K8_STEP1(_mm512_and_si512(_mm512_mask_srli_epi32(w2, 0x00FFu, w2, 16), low16), 13);
-            }
-            {
-                const __m512i wa3 = _mm512_mask_blend_epi32(0x00FFu, w3, w2);
-                EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w3, wa3, sr2), low16), 14);
-                EXL3_K8_STEP1(_mm512_and_si512(_mm512_mask_srli_epi32(w3, 0x00FFu, w3, 16), low16), 15);
-            }
-#pragma GCC unroll 8
-            for (int i = 0; i < N; ++i) _mm512_storeu_ps(acc[i] + t * 16, a[i]);
         }
+        EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w0, wa0, sr0), low16), 0);
+        EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w0, wa0, sr1), low16), 1);
+        {
+            const __m512i wa1 = _mm512_mask_blend_epi32(0x00FFu, w1, w0);
+            EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w1, wa1, sr0), low16), 2);
+            EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w1, wa1, sr1), low16), 3);
+        }
+        {
+            const __m512i wa2 = _mm512_mask_blend_epi32(0x00FFu, w2, w1);
+            EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w2, wa2, sr0), low16), 4);
+            EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w2, wa2, sr1), low16), 5);
+        }
+        {
+            const __m512i wa3 = _mm512_mask_blend_epi32(0x00FFu, w3, w2);
+            EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w3, wa3, sr0), low16), 6);
+            EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w3, wa3, sr1), low16), 7);
+        }
+        EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w0, wa0, sr2), low16), 8);
+        EXL3_K8_STEP1(_mm512_and_si512(_mm512_mask_srli_epi32(w0, 0x00FFu, w0, 16), low16), 9);
+        {
+            const __m512i wa1 = _mm512_mask_blend_epi32(0x00FFu, w1, w0);
+            EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w1, wa1, sr2), low16), 10);
+            EXL3_K8_STEP1(_mm512_and_si512(_mm512_mask_srli_epi32(w1, 0x00FFu, w1, 16), low16), 11);
+        }
+        {
+            const __m512i wa2 = _mm512_mask_blend_epi32(0x00FFu, w2, w1);
+            EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w2, wa2, sr2), low16), 12);
+            EXL3_K8_STEP1(_mm512_and_si512(_mm512_mask_srli_epi32(w2, 0x00FFu, w2, 16), low16), 13);
+        }
+        {
+            const __m512i wa3 = _mm512_mask_blend_epi32(0x00FFu, w3, w2);
+            EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w3, wa3, sr2), low16), 14);
+            EXL3_K8_STEP1(_mm512_and_si512(_mm512_mask_srli_epi32(w3, 0x00FFu, w3, 16), low16), 15);
+        }
+#pragma GCC unroll 8
+        for (int i = 0; i < N; ++i) _mm512_storeu_ps(acc[i] + t * 16, a[i]);
     }
 #undef EXL3_K8_STEP1
 #undef EXL3_K8_STEP2
+}
+
+template <int N>
+EXL3_AVX512_VBMI2 void rows_avx512_k8(const Exl3Part& m, const float* const* xh, int ks0, int ks1, int t0, int t1,
+                                      float* const* acc) {
+    const int ld = m.n / 16;
+    const size_t row_words = (size_t) ld * 32;
+    const int span = t1 - t0;
+    if (ks0 >= ks1) {
+        for (int i = 0; i < N; ++i)
+            for (int c = 16 * t0; c < 16 * t1; c += 16) _mm512_storeu_ps(acc[i] + c, _mm512_setzero_ps());
+        return;
+    }
+    const uint32_t* row = m.trellis + (size_t) ks0 * row_words;
+    if constexpr (N == 1) {
+        rows_k8_n1_ks<true>(row, row_words, span, ld, xh[0] + ks0 * 16, t0, t1, acc[0]);
+        row += row_words;
+        for (int ks = ks0 + 1; ks < ks1; ++ks, row += row_words)
+            rows_k8_n1_ks<false>(row, row_words, span, ld, xh[0] + ks * 16, t0, t1, acc[0]);
+        return;
+    } else {
+        alignas(64) float xk[16][N];
+        for (int r = 0; r < 16; ++r)
+            for (int i = 0; i < N; ++i) xk[r][i] = xh[i][ks0 * 16 + r];
+        rows_k8_n_ks<N, true>(row, row_words, span, ld, &xk[0][0], t0, t1, acc);
+        row += row_words;
+        for (int ks = ks0 + 1; ks < ks1; ++ks, row += row_words) {
+            for (int r = 0; r < 16; ++r)
+                for (int i = 0; i < N; ++i) xk[r][i] = xh[i][ks * 16 + r];
+            rows_k8_n_ks<N, false>(row, row_words, span, ld, &xk[0][0], t0, t1, acc);
+        }
+    }
 }
 }  // namespace vnni_k8
 #undef EXL3_T
