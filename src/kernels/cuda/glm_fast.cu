@@ -4767,10 +4767,12 @@ struct RouteWinArgs {
     int pcie_promo_cap;
     unsigned int* parx_done;
     int par_x;
+    int par_w;
 };
 
 __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(const MAYA_GRID_CONSTANT RouteWinArgs a) {
-    const int tid = threadIdx.x, lane = tid & 31;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    constexpr int kRouteWarps = ROUTE_THREADS >> 5;
     if (a.par_x && (int) blockIdx.x >= 1 && (int) blockIdx.x <= a.T) {
         const int ti = (int) blockIdx.x - 1;
         const int t = a.t0 + ti;
@@ -4828,13 +4830,23 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
     __shared__ int s_scr_eid[16];
     __shared__ int16_t s_eid_to_u[512];
     __shared__ unsigned int s_u, s_seq_base;
-    __shared__ unsigned long long s_plan[8], s_fsrc[8], s_pp[8], s_cs[8];
-    __shared__ unsigned int s_mask, s_fetch, s_promo, s_cpu;
+    __shared__ unsigned long long s_plan_w[kRouteWarps][8], s_fsrc_w[kRouteWarps][8], s_pp_w[kRouteWarps][8],
+        s_cs_w[kRouteWarps][8];
+    __shared__ unsigned int s_mask_w[kRouteWarps], s_fetch_w[kRouteWarps], s_promo_w[kRouteWarps], s_cpu_w[kRouteWarps];
     __shared__ int s_bad;
     __shared__ MoeRequest* s_pub_rq[16];
     __shared__ unsigned int s_pub_seq[16];
     constexpr int kHeadWords = (int) (offsetof(MoeRequest, x) / 8);
-    __shared__ unsigned long long s_rq[kHeadWords];
+    __shared__ unsigned long long s_rq_w[kRouteWarps][kHeadWords];
+    unsigned long long* const s_plan = s_plan_w[0];
+    unsigned long long* const s_fsrc = s_fsrc_w[0];
+    unsigned long long* const s_pp = s_pp_w[0];
+    unsigned long long* const s_cs = s_cs_w[0];
+    unsigned int& s_mask = s_mask_w[0];
+    unsigned int& s_fetch = s_fetch_w[0];
+    unsigned int& s_promo = s_promo_w[0];
+    unsigned int& s_cpu = s_cpu_w[0];
+    unsigned long long* const s_rq = s_rq_w[0];
 
     unsigned long long* const spares = a.md.tab + 2 * (size_t) a.md.n_keys + (size_t) a.layer * kSpares;
     if (tid == 0) {
@@ -4852,8 +4864,11 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
 
     const size_t lk = (size_t) a.layer * E;
     const int win_n = a.t0 + a.T;
+    const bool use_parw = a.par_w && E <= 512 && a.T <= kRouteWarps && a.k <= 8 && s_bad == 0 &&
+                          !(a.md.dcnt != nullptr && ((s_seq_base & 4095u) + (unsigned int) a.T) >= 4096u);
 
     // Pass 1: top-k selection, weight normalization, VRAM/RAM table lookup & dcnt updates for all T tokens
+    if (!use_parw) {
     for (int ti = 0; ti < a.T; ++ti) {
         const int t = a.t0 + ti;
         const unsigned int seq_t = s_seq_base + (unsigned int) (ti + 1);
@@ -4913,9 +4928,114 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
         }
         __syncthreads();
     }
+    } else {
+        if (warp < a.T) {
+            const int ti = warp;
+            const int t = a.t0 + ti;
+            const float* const lg = a.logits + (size_t) t * E;
+            float v[16];
+            int local_bad = 0;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const int e = lane + 32 * j;
+                if (e < E) {
+                    const float l = lg[e];
+                    const float p = 1.0f / (1.0f + expf(-l));
+                    const float sel = a.bias ? p + a.bias[e] : p;
+                    v[j] = sel;
+                    if (!isfinite(l) || !isfinite(sel)) local_bad = 1;
+                } else {
+                    v[j] = -INFINITY;
+                }
+            }
+            bool pick_bad = (__ballot_sync(0xffffffffu, local_bad != 0) != 0u);
+            int my_id = -1;
+            float my_p = 0.0f;
+            for (int r = 0; r < a.k; ++r) {
+                float bv = -INFINITY;
+                int bi = 0x7fffffff;
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const int e = lane + 32 * j;
+                    if (e < E && (v[j] > bv || (v[j] == bv && e < bi))) {
+                        bv = v[j];
+                        bi = e;
+                    }
+                }
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) {
+                    const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                    const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                    if (ov > bv || (ov == bv && oi < bi)) {
+                        bv = ov;
+                        bi = oi;
+                    }
+                }
+                const bool ok = bi >= 0 && bi < E && isfinite(bv);
+                if (!ok) pick_bad = true;
+                if (ok) {
+#pragma unroll
+                    for (int j = 0; j < 16; ++j)
+                        if (lane + 32 * j == bi) v[j] = -INFINITY;
+                    if (lane == r) {
+                        my_id = bi;
+                        my_p = 1.0f / (1.0f + expf(-lg[bi]));
+                    }
+                }
+            }
+            if (pick_bad) {
+                if (lane == 0) {
+                    atomicMax(&s_bad, 1);
+                    s_w_bad[ti] = 1;
+                }
+            } else {
+                if (lane == 0) s_w_bad[ti] = 0;
+                const float pv = lane < a.k ? my_p : 0.0f;
+                double sum = 0.0;
+                for (int i = 0; i < a.k; ++i) sum += (double) __shfl_sync(0xffffffffu, pv, i);
+                const float inv_w = (float) (!a.norm_w ? 1.0 : 1.0 / fmax(sum, 6.103515625e-5));
+                if (lane < a.k) {
+                    const int e = my_id;
+                    const size_t key = lk + (size_t) e;
+                    s_w_ids[ti][lane] = e;
+                    s_w_w[ti][lane] = (float) ((double) pv * inv_w * a.w_scale);
+                    unsigned long long tab_p = a.md.tab[key];
+                    if (tab_p == 0ull && a.scr_used != nullptr && a.scr_eid != nullptr) {
+                        const unsigned int u = s_u;
+                        const unsigned int own = (u >> 16) & 0xFFFFu;
+                        const unsigned int active = own ? (u & own) : (u & 0xFFFFu);
+                        if (active != 0u) {
+                            for (int j = 0; j < 16; ++j) {
+                                if (((active >> j) & 1u) && s_scr_eid[j] == e) {
+                                    tab_p = a.md.scratch[j];
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    s_w_tab[ti][lane] = tab_p;
+                    s_w_rtab[ti][lane] = a.md.tab[(size_t) a.md.n_keys + key];
+                    s_w_ho[ti][lane] = a.md.helper_owned ? a.md.helper_owned[key] : (uint8_t) 0;
+                }
+            }
+        }
+        __syncthreads();
+    }
 
     // Pass 1.5: Window-global deduplication & PCIe/CPU assignment (ZERO CPU/PCIe duplicates!)
     if (tid == 0) {
+        if (use_parw) {
+            int sticky = 0;
+            for (int ti = 0; ti < a.T; ++ti) {
+                if (s_w_bad[ti] != 0) sticky = 1;
+                s_w_bad[ti] = sticky;
+                if (sticky != 0) continue;
+                for (int i = 0; i < a.k; ++i) {
+                    const size_t key = lk + (size_t) s_w_ids[ti][i];
+                    s_w_cnt[ti][i] = a.md.dcnt != nullptr ? ++a.md.dcnt[key] : 0u;
+                }
+            }
+        }
         int nu = 0;
         for (int ti = 0; ti < a.T; ++ti) {
             if (s_w_bad[ti] != 0) continue;
@@ -5011,6 +5131,143 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
     __syncthreads();
 
     // Pass 2: emit per-token plans, fetch lists (deduplicated), and host ring requests
+    const bool use_parw_p2 = use_parw && (s_bad == 0);
+    if (use_parw_p2) {
+        if (tid == 0) {
+            for (int ti = 0; ti < a.T; ++ti) {
+                const int t = a.t0 + ti;
+                const unsigned int seq_t = s_seq_base + (unsigned int) (ti + 1);
+                MoeRequest* const rq = ring_entry(a.md.ring, seq_t, a.md.ring_n, a.md.ring_stride);
+                unsigned int* const cseq_t = (t == 0) ? a.md.cpu_seq : (a.cpu_seq_w + 16 * t);
+                unsigned int mask = 0, fetch = 0, promo = 0, cpu = 0;
+                int next_spare = 0;
+                for (int i = 0; i < a.k; ++i) {
+                    unsigned long long ptr = s_w_tab[ti][i];
+                    unsigned long long src = 0ull;
+                    s_pp_w[ti][i] = 0ull;
+                    s_cs_w[ti][i] = 0ull;
+                    if (ptr == 0ull && i >= a.skip_from) {
+                    } else if (ptr == 0ull && s_w_ho[ti][i] != 0) {
+                        cpu |= 1u << i;
+                    } else if (ptr == 0ull) {
+                        const int u = s_w_umap[ti][i];
+                        if (u >= 0) {
+                            if (s_u_ptr[u] != 0ull) {
+                                ptr = s_u_ptr[u];
+                                if (!s_u_claimed[u]) {
+                                    s_u_claimed[u] = 1;
+                                    src = s_u_rtab[u];
+                                    fetch |= 1u << i;
+                                    if (s_u_promo[u]) {
+                                        promo |= 1u << i;
+                                        s_pp_w[ti][i] = ptr;
+                                    }
+                                }
+                            } else {
+                                cpu |= 1u << i;
+                                s_cs_w[ti][i] = s_u_rtab[u];
+                            }
+                        } else {
+                            // Disk miss fallback (inactive in RAM-resident mode)
+                            while (next_spare < kSpares && s_sp[next_spare] == 0ull) ++next_spare;
+                            if (next_spare < kSpares && (a.promote_min <= 1 || s_w_cnt[ti][i] >= (unsigned int) a.promote_min)) {
+                                ptr = s_sp[next_spare];
+                                s_sp[next_spare] = 0ull;
+                                spares[next_spare] = 0ull;
+                                a.md.tab[lk + (size_t) s_w_ids[ti][i]] = ptr;
+                                promo |= 1u << i;
+                                s_pp_w[ti][i] = ptr;
+                            } else if (a.scr_used != nullptr) {
+                                const unsigned int u_bits = s_u;
+                                int j = 0;
+                                while (j < 16 && ((u_bits >> j) & 1u)) ++j;
+                                if (j < 16) {
+                                    s_u = u_bits | (1u << j);
+                                    if (a.scr_eid != nullptr) s_scr_eid[j] = -1;
+                                    ptr = a.md.scratch[j];
+                                } else {
+                                    a.scr_used[1] |= 0x80000000u;
+                                    ptr = a.md.scratch[i];
+                                }
+                            } else {
+                                ptr = a.md.scratch[i];
+                            }
+                            mask |= 1u << i;
+                        }
+                    }
+                    s_plan_w[ti][i] = ptr;
+                    s_fsrc_w[ti][i] = src;
+                }
+                s_mask_w[ti] = mask;
+                s_fetch_w[ti] = fetch;
+                s_promo_w[ti] = promo;
+                s_cpu_w[ti] = cpu;
+                s_pub_rq[ti] = rq;
+                s_pub_seq[ti] = seq_t;
+                *a.md.pf_n = 0;
+                *a.md.wait_seq = mask ? seq_t : 0u;
+                if (cseq_t != nullptr) *cseq_t = cpu ? seq_t : 0u;
+                a.mcpu_flag[t] = 0;
+            }
+        }
+        __syncthreads();
+        if (warp < a.T) {
+            const int ti = warp;
+            const int t = a.t0 + ti;
+            MoeRequest* const rq = s_pub_rq[ti];
+            if (lane < 8) {
+                const bool on = lane < a.k;
+                if (on) {
+                    a.mplan_ptr[8 * t + lane] = s_plan_w[ti][lane];
+                    a.mplan_w[8 * t + lane] = s_w_w[ti][lane];
+                    a.mplan_id[8 * t + lane] = s_w_ids[ti][lane];
+                }
+                a.mfetch[8 * t + lane] = on ? s_fsrc_w[ti][lane] : 0ull;
+            }
+            if (!a.par_x && s_cpu_w[ti] != 0u) {
+                const float* const xt = a.x + (size_t) t * a.n_embd;
+                if ((((uintptr_t) rq->x | (uintptr_t) xt) & 15u) == 0u && (a.n_embd & 3) == 0) {
+                    float4* const d4 = (float4*) rq->x;
+                    const float4* const s4 = (const float4*) xt;
+                    const int n4 = a.n_embd >> 2;
+                    for (int e = lane; e < n4; e += 32) d4[e] = s4[e];
+                } else {
+                    for (int e = lane; e < a.n_embd; e += 32) rq->x[e] = xt[e];
+                }
+            }
+            MoeRequest* const q = (MoeRequest*) s_rq_w[ti];
+            if (lane == 0) {
+                q->layer = a.layer;
+                q->error = 0;
+                q->miss_mask = s_mask_w[ti];
+                q->fetch_mask = s_fetch_w[ti];
+                q->promo_mask = s_promo_w[ti];
+                q->cpu_mask = s_cpu_w[ti];
+                q->win = t;
+                q->win_n = win_n;
+                q->win_rows = 0;
+                q->pad_ = 0;
+                q->skip_mask = 0;
+                q->pf_n = 0;
+                rq->layer = a.layer;
+            }
+            if (lane < 8) {
+                const bool on = lane < a.k;
+                q->ids[lane] = on ? s_w_ids[ti][lane] : 0;
+                q->w[lane] = on ? s_w_w[ti][lane] : 0.0f;
+                q->promo_ptr[lane] = on ? s_pp_w[ti][lane] : 0ull;
+                q->pred[lane] = 0;
+                q->cpu_src[lane] = on ? s_cs_w[ti][lane] : 0ull;
+                q->pf_ids[lane] = 0;
+                q->pf_ptr[lane] = 0ull;
+            }
+            for (int idx = lane; idx < kAhead * 8; idx += 32) q->ahead[idx / 8][idx % 8] = (short) -1;
+            if (lane < 16) q->near_ids[lane] = (short) -1;
+            __syncwarp();
+            for (int w8 = 1 + lane; w8 < kHeadWords; w8 += 32) ((unsigned long long*) rq)[w8] = s_rq_w[ti][w8];
+        }
+        __syncthreads();
+    } else {
     for (int ti = 0; ti < a.T; ++ti) {
         const int t = a.t0 + ti;
         const unsigned int seq_t = s_seq_base + (unsigned int) (ti + 1);
@@ -5167,6 +5424,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
         __syncthreads();
         for (int w8 = 1 + tid; w8 < kHeadWords; w8 += ROUTE_THREADS) ((unsigned long long*) rq)[w8] = s_rq[w8];
         __syncthreads();
+    }
     }
 
     if (a.par_x) {
@@ -8272,15 +8530,30 @@ void moe_route_win(const MoeRouteWin& in, cudaStream_t s) {
         const char* v = getenv("MAYA_GLM_WIN_ROUTE_PARX");
         return v != nullptr && std::atoi(v) != 0 ? 1 : 0;
     }();
+    static const int parw_env = [] {
+        const char* v = getenv("MAYA_GLM_WIN_ROUTE_PARW");
+        return v != nullptr && std::atoi(v) != 0 ? 1 : 0;
+    }();
     int sms = 0;
     {
+        static int cached_sms[16] = {};
         int dev = 0;
         cudaGetDevice(&dev);
-        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        if (dev >= 0 && dev < 16) {
+            if (cached_sms[dev] == 0) {
+                int s_cnt = 0;
+                cudaDeviceGetAttribute(&s_cnt, cudaDevAttrMultiProcessorCount, dev);
+                cached_sms[dev] = s_cnt > 0 ? s_cnt : 1;
+            }
+            sms = cached_sms[dev];
+        } else {
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        }
     }
     a.pcie_promo_cap = pcie_promo_cap_env;
     a.parx_done = in.parx_done;
     a.par_x = (a.global_route && parx_env && in.parx_done != nullptr && sms >= 1 + in.T + in.T * sh_blocks) ? 1 : 0;
+    a.par_w = (a.global_route && parw_env) ? 1 : 0;
     if (a.global_route)
         moe_route_win_global_kernel<<<1 + (a.par_x ? in.T : 0) + in.T * sh_blocks, ROUTE_THREADS, 0, s>>>(a);
     else
