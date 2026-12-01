@@ -2156,7 +2156,7 @@ void Glm5Model::dflash_reset() {
 // and the kept positions' trunk features into the drafter's ring.  After the prompt's last forward().
 bool Glm5Model::decode_dflash(maya::kernels::SamplerParams& sp, int64_t max_new, int n_max, float p_min,
                               const std::function<bool(int)>& emit, int64_t& produced, std::string& err, int n_min,
-                              float p_cum) {
+                              float p_cum, const std::function<bool()>& stop_round) {
     produced = 0;
     if (!dflash_ready()) {
         err = "glm dflash: no draft loaded";
@@ -2208,7 +2208,7 @@ bool Glm5Model::decode_dflash(maya::kernels::SamplerParams& sp, int64_t max_new,
     y = forced(y);
     sp.counter += 1;
     ++produced;
-    if (!emit(y) || produced >= max_new || pos_ + 1 >= max_ctx_) return true;
+    if (!emit(y) || produced >= max_new || pos_ + 1 >= max_ctx_ || (stop_round && stop_round())) return true;
     // the prompt's positions (their passes are done) into the ring
     for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
         cudaSetDevice(m->dev_);
@@ -2359,7 +2359,7 @@ bool Glm5Model::decode_dflash(maya::kernels::SamplerParams& sp, int64_t max_new,
             sp.counter += 1;
             ++produced;
             last_tok_ = y2;
-            if (!emit(y2) || produced >= max_new || pos_ + 1 >= max_ctx_) break;
+            if (!emit(y2) || produced >= max_new || pos_ + 1 >= max_ctx_ || (stop_round && stop_round())) break;
             y = y2;
             continue;
         }
@@ -2482,7 +2482,7 @@ bool Glm5Model::decode_dflash(maya::kernels::SamplerParams& sp, int64_t max_new,
         sp.counter += 1;
         ++produced;
         last_tok_ = y2;
-        if (!emit(y2) || produced >= max_new || pos_ + 1 >= max_ctx_) break;
+        if (!emit(y2) || produced >= max_new || pos_ + 1 >= max_ctx_ || (stop_round && stop_round())) break;
         y = y2;
         if (pipe) {
             // the next window's anchor now, behind the commit; the drafter's catch-up at the top of the round

@@ -29,7 +29,7 @@ void Glm5Model::seq_bind(int s) {
     o.snap = snap_;
     o.snap_pool = snap_pool_;
     o.snap_pos = snap_pos_;
-    o.kda_bak = kda_bak_;
+    if (mtpw_ != nullptr) o.kda_bak = kda_bak_;
     o.last_tok = last_tok_;
     o.img_pos = std::move(img_pos_);
     o.img_rows = std::move(img_rows_);
@@ -50,7 +50,8 @@ void Glm5Model::seq_bind(int s) {
     snap_ = n.snap;
     snap_pool_ = n.snap_pool;
     snap_pos_ = n.snap_pos;
-    kda_bak_ = n.kda_bak;
+    if (mtpw_ != nullptr) kda_bak_ = n.kda_bak;
+    kda_bak_cur_ = false;
     last_tok_ = n.last_tok;
     img_pos_ = std::move(n.img_pos);
     img_rows_ = std::move(n.img_rows);

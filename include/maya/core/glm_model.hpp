@@ -1124,7 +1124,7 @@ public:
     /// n_min / p_cum: GlmDflash::draft_finish's (< 0: MAYA_GLM_DFLASH_MIN / _CUM, else 0)
     bool decode_dflash(maya::kernels::SamplerParams& sp, int64_t max_new, int n_max, float p_min,
                        const std::function<bool(int)>& emit, int64_t& produced, std::string& err, int n_min = -1,
-                       float p_cum = -1.0f);
+                       float p_cum = -1.0f, const std::function<bool()>& stop_round = {});
     // ---- the batched prompt path (src/core/glm_prefill.cu)
     struct PrefillState;
     PrefillState* pf_ = nullptr;

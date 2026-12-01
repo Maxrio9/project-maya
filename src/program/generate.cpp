@@ -2601,9 +2601,11 @@ static int glm_pack_generate(const Options& o) {
         std::fprintf(stderr, "glm multi mtp: the running requests verify up to %d drafts each in their batched steps "
                              "(%d rows a group)\n", maya::core::Glm5Model::multi_mtp_setting(),
                      maya::core::Glm5Model::rows_max());
+    static const bool multi_dflash_c1 = env_num("MAYA_GLM_MULTI_DFLASH_C1", 1) != 0;
     if (multi && model.dflash_ready())
-        std::fprintf(stderr, "glm dflash: not used with MAYA_GLM_SEQS=%d - the several-conversation scheduler decodes "
-                             "without it (and without the MTP block, which --dflash leaves unloaded)\n",
+        std::fprintf(stderr, "glm dflash: %s with MAYA_GLM_SEQS=%d (without the MTP block, which --dflash leaves unloaded)\n",
+                     multi_dflash_c1 ? "used when 1 conversation is active (MAYA_GLM_MULTI_DFLASH_C1=1); batched rows when 2+ run"
+                                     : "not used (MAYA_GLM_MULTI_DFLASH_C1=0) - the several-conversation scheduler decodes without it",
                      model.seq_count());
     struct Ctx {   // a context's driver-side state while another one is bound (the bound one's is in the globals)
         std::vector<int32_t> snap_tokens;
@@ -2615,6 +2617,7 @@ static int glm_pack_generate(const Options& o) {
     };
     std::vector<Ctx> ctxs((size_t) model.seq_count());
     int cur_ctx = 0;
+    int dflash_ctx = -1;
     uint64_t ctx_clock = 0;
     const auto bind_ctx = [&](int c) {
         if (c != cur_ctx) {
@@ -2650,7 +2653,7 @@ static int glm_pack_generate(const Options& o) {
         int32_t force = -1;      // the next token instead of the sampled one (the thinking budget, the loop guard)
         int32_t pending = -1;    // written, not fed yet
         bool ready = false;      // just admitted: the first sample's logits are on the tail
-        bool inflight = false, done = false, pause = false, keep = false;
+        bool inflight = false, done = false, pause = false, keep = false, dflash_valid = false;
         const char* finish = "length";
         size_t reuse = 0;
         std::chrono::steady_clock::time_point t0, t1;
@@ -3025,6 +3028,10 @@ static int glm_pack_generate(const Options& o) {
         for (auto& gp : gens) {
             Gen& g = *gp;
             if (!g.ready || g.done) continue;
+            if (gens.size() > 1) {
+                g.dflash_valid = false;
+                dflash_ctx = -1;
+            }
             bind_ctx(g.ctx);
             const int tok = model.sample_token(g.sp, err);
             g.ready = false;
@@ -3063,6 +3070,7 @@ static int glm_pack_generate(const Options& o) {
         }
         for (const auto& d : deferred_pauses) ctxs[(size_t) d.ctx].busy = false;   // (their states go with the rest)
         deferred_pauses.clear();
+        dflash_ctx = -1;
         for (int c = 0; c < (int) ctxs.size(); ++c) {
             bind_ctx(c);
             snap_tokens.clear();
@@ -3077,6 +3085,7 @@ static int glm_pack_generate(const Options& o) {
         gap_failed = false;
         for (const auto& d : deferred_pauses) ctxs[(size_t) d.ctx].busy = false;   // (their states go with the rest)
         deferred_pauses.clear();
+        dflash_ctx = -1;
         for (int c = 0; c < (int) ctxs.size(); ++c) {
             bind_ctx(c);
             snap_tokens.clear();
@@ -3192,6 +3201,11 @@ static int glm_pack_generate(const Options& o) {
         }
         gap_failed = false;
         bind_ctx(best);
+        if (model.dflash_ready() && dflash_ctx != best) {
+            model.dflash_reset();
+            dflash_ctx = best;
+            for (auto& gp : gens) gp->dflash_valid = false;
+        }
         model.set_image_rows(cur_img_pos, cur_img_rows);
         model.force_next(-1);
         ctxs[(size_t) best].busy = true;
@@ -3288,6 +3302,7 @@ static int glm_pack_generate(const Options& o) {
             return;
         }
         g->ready = true;
+        g->dflash_valid = model.dflash_ready() && dflash_ctx == g->ctx && gens.empty();
         gens.push_back(std::move(g));
         if (gens.size() > 1 && !resolve_ready()) multi_fail(err);   // the others decode: its first token now
         if (!deferred_pauses.empty() && gens.size() > 1) flush_pauses();   // (its first token taken: the tail is free)
@@ -3340,6 +3355,63 @@ static int glm_pack_generate(const Options& o) {
             std::none_of(gens.begin(), gens.end(), [](const std::unique_ptr<Gen>& p) { return p->ready && !p->done; }))
             flush_pauses();
         Gen* only = gens.size() == 1 ? gens[0].get() : nullptr;
+        if (only != nullptr && !only->inflight && multi_spec && multi_dflash_c1 && !step_no_spec &&
+            model.dflash_ready() && only->dflash_valid) {
+            Gen& g = *only;
+            bind_ctx(g.ctx);
+            if (g.pending >= 0) {
+                if (!model.forward({g.pending}, lg, err)) {
+                    multi_fail(err);
+                    return;
+                }
+                g.pending = -1;
+            }
+            g.ready = false;
+            model.force_next(g.force);
+            g.force = -1;
+            int32_t last = -1, forced_unused = -1;
+            bool interrupted = false;
+            int64_t n_spec = 0;
+            const int n_max = o.spec >= 2 ? o.spec - 1 : -1;
+            const float p_min = o.spec_min_p_set ? (float) o.spec_min_p : -1.0f;
+            const bool ok = model.decode_dflash(
+                g.sp, g.max_new - g.produced, n_max, p_min,
+                [&](int tok) {
+                    forced_unused = -1;
+                    last = tok;
+                    if (!gen_token(g, tok)) return false;
+                    if (g.force >= 0) {
+                        model.force_next(g.force);
+                        forced_unused = g.force;
+                        g.force = -1;
+                    }
+                    return true;
+                },
+                n_spec, err, -1, -1.0f,
+                [&]() -> bool {
+                    if (input_pending()) {
+                        interrupted = true;
+                        return true;
+                    }
+                    return false;
+                });
+            if (forced_unused >= 0) {
+                g.force = forced_unused;
+                model.force_next(-1);
+            }
+            if (!ok) {
+                multi_fail(err);
+                return;
+            }
+            if (interrupted) {
+                g.pending = last;
+                g.dflash_valid = false;
+            } else {
+                gen_finish(g);
+            }
+            gen_sweep();
+            return;
+        }
         static const bool spec_win_env = model.spec_win_mode() != 0;
         if (only != nullptr && !only->inflight && multi_spec && !step_no_spec && model.spec_ready() && spec_win_env) {
             Gen& g = *only;
@@ -3525,6 +3597,8 @@ static int glm_pack_generate(const Options& o) {
                     sps.push_back(gp->sp);
                 }
             if (!rg.empty()) {
+                dflash_ctx = -1;
+                for (Gen* gp : rg) gp->dflash_valid = false;
                 out.resize(rg.size());
                 if (!model.multi_rows(seqs.data(), toks.data(), sps.data(), (int) rg.size(), out.data(), err)) {
                     multi_fail(err);
