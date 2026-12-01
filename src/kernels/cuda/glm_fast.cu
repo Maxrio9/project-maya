@@ -2203,6 +2203,14 @@ static int bf16_w1_sms() {
     return v;
 }
 
+static bool bf16_w1_on() {
+    static const bool on = [] {
+        const char* v = getenv("MAYA_GLM_MV_BF16_W1");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 // 1-row-per-block, 2-cols-per-warp 4x-unrolled BF16 GEMV for small-row projections (router / KDA / DSA gates)
 __global__ void __launch_bounds__(256) mvc_kernel_bf16_w1(const MAYA_GRID_CONSTANT MvBatch b) {
     if (b.skip != nullptr && *b.skip) return;
@@ -2265,6 +2273,52 @@ __global__ void __launch_bounds__(256) mvc_kernel_bf16_w1(const MAYA_GRID_CONSTA
         const float v1 = warp_sum(s1);
         if (lane == 0) J.y[(c0 + 1) * J.y_cstride + row] = mv_out(J.alpha, v1, J.bias ? J.bias[row] : 0.0f);
     }
+}
+
+// 1-warp/row 4x-unrolled BF16 GEMV for single-column small-row projections on high-SM GPUs.
+__global__ void __launch_bounds__(32) mv_kernel_bf16_w1(const MAYA_GRID_CONSTANT MvBatch b) {
+    if (b.skip != nullptr && *b.skip) return;
+    const int bid = blockIdx.x;
+    int ji = 0;
+    while (ji < b.n - 1 && bid >= b.blk_end[ji]) ++ji;
+    const MvJob& J = b.j[ji];
+    const int blk0 = ji ? b.blk_end[ji - 1] : 0;
+    const int row = bid - blk0;
+    const int lane = threadIdx.x & 31;
+    if (row >= J.n_out) return;
+    const uint4* __restrict__ r8 = (const uint4*) ((const uint16_t*) J.w + (size_t) row * J.n_in);
+    const float* __restrict__ x0 = J.xf;
+    float s0 = 0.0f;
+    const int nk = J.n_in / 8;
+    int k = lane;
+    for (; k + 96 < nk; k += 128) {
+        const uint4 wva[4] = {__ldg(r8 + k), __ldg(r8 + k + 32), __ldg(r8 + k + 64), __ldg(r8 + k + 96)};
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const uint4 wv = wva[u];
+            const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
+            const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
+            const float w4 = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
+            const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
+            const int o = 8 * (k + u * 32);
+            const float4 a0 = __ldg((const float4*) (x0 + o));
+            const float4 b0 = __ldg((const float4*) (x0 + o + 4));
+            s0 += w0 * a0.x + w1 * a0.y + w2 * a0.z + w3 * a0.w + w4 * b0.x + w5 * b0.y + w6 * b0.z + w7 * b0.w;
+        }
+    }
+    for (; k < nk; k += 32) {
+        const uint4 wv = __ldg(r8 + k);
+        const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
+        const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
+        const float w4 = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
+        const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
+        const int o = 8 * k;
+        const float4 a0 = __ldg((const float4*) (x0 + o));
+        const float4 b0 = __ldg((const float4*) (x0 + o + 4));
+        s0 += w0 * a0.x + w1 * a0.y + w2 * a0.z + w3 * a0.w + w4 * b0.x + w5 * b0.y + w6 * b0.z + w7 * b0.w;
+    }
+    const float v0 = warp_sum(s0);
+    if (lane == 0) J.y[row] = mv_out(J.alpha, v0, J.bias ? J.bias[row] : 0.0f);
 }
 #endif
 #include "glmd_mv_ext.cuh"   // glm-dsa B10.6/B10.7: more mv types and the sm_70 GEMV variants (ext_mv)
@@ -7484,12 +7538,8 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
                 if (!done[i] && jobs[i].type == T && jobs[i].ncol > 1) nc = std::max(nc, jobs[i].ncol);
             const int nc_t = nc <= 2 ? 2 : nc <= 4 ? 4 : nc <= 8 ? 8 : 16;   // mvc_launch's instantiation
 #if !defined(MAYA_USE_HIP)
-            static const bool bf16_w1_on = [] {
-                const char* v = getenv("MAYA_GLM_MV_BF16_W1");
-                return v == nullptr || std::atoi(v) != 0;
-            }();
             bool use_bf16_w1 = false;
-            if (T == kTypeBF16 && bf16_w1_on) {
+            if (T == kTypeBF16 && bf16_w1_on()) {
                 int total_rows = 0;
                 bool all_mul8 = true;
                 for (int i = 0; i < n; ++i)
@@ -7619,6 +7669,33 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
             }
         }
     }
+#if !defined(MAYA_USE_HIP)
+    if (bf16_w1_on()) {
+        int total_rows = 0;
+        bool all_mul8 = true;
+        for (int i = 0; i < n; ++i)
+            if (!done[i] && jobs[i].type == kTypeBF16 && jobs[i].ncol == 1) {
+                total_rows += jobs[i].n_out;
+                if ((jobs[i].n_in & 7) != 0) all_mul8 = false;
+            }
+        if (all_mul8 && total_rows > 0 && total_rows < bf16_w1_sms() * MV_ROWS) {
+            MvBatch b{};
+            b.skip = g_skip;
+            int acc = 0, m = 0;
+            for (int i = 0; i < n; ++i)
+                if (!done[i] && jobs[i].type == kTypeBF16 && jobs[i].ncol == 1) {
+                    b.j[m] = jobs[i];
+                    acc += jobs[i].n_out;
+                    b.blk_end[m++] = acc;
+                    done[i] = true;
+                }
+            if (m > 0) {
+                b.n = m;
+                mv_kernel_bf16_w1<<<acc, 32, 0, s>>>(b);
+            }
+        }
+    }
+#endif
     MvBatch b{};
     b.skip = g_skip;
     int acc = 0, m = 0;
