@@ -97,6 +97,52 @@ __device__ float block_sum(float v, float* red) {
     return t;
 }
 
+struct BlkQ8_1 {
+    __half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(BlkQ8_1) == 36, "q8_1 block layout");
+
+__device__ __forceinline__ float dflash_warp_max(float v) {
+#if defined(MAYA_USE_HIP) && defined(__gfx906__)
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x401f)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x201f)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x101f)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x4e, 0xf, 0xf, false)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0xb1, 0xf, 0xf, false)));
+    return v;
+#else
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+#endif
+}
+
+__device__ __forceinline__ void dflash_q8_1_store_warp(float v, BlkQ8_1* dst, int lane) {
+    const float amax = dflash_warp_max(fabsf(v));
+    const float sum = warp_sum(v);
+    const float d = fminf(amax / 127.0f, 65504.0f);
+    const int8_t q = amax == 0.0f ? 0 : (int8_t) fmaxf(-127.0f, fminf(127.0f, roundf(v / d)));
+    dst->qs[lane] = q;
+    if (lane == 0) dst->ds = make_half2(d, fmaxf(-65504.0f, fminf(65504.0f, sum)));
+}
+
+static bool dflash_fused_on() {
+    static const bool on = [] {
+        const char* v = getenv("MAYA_GLM_DFLASH_FUSED");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+static bool dflash_dump_on() {
+    static const bool on = [] {
+        const char* v = getenv("MAYA_GLM_DFLASH_DUMP");
+        return v != nullptr && v[0] != '\0';
+    }();
+    return on;
+}
+
 // ---- the trunk side: a pass's rows -> the mean of their hc streams (the drafter's feature of that layer)
 __global__ void hc_mean_kernel(const float* __restrict__ R, int hc, int E, float* __restrict__ out) {
     const int t = blockIdx.x;
@@ -121,12 +167,51 @@ __global__ void rms_rows_kernel(const float* __restrict__ x, int ldx, const floa
     for (int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = xr[i] * r * w[i];
 }
 
+// fused rms + q8_1 (n % 256 == 0, blockDim.x == 256): exact same ss sum order as rms_rows_kernel
+__global__ void rms_rows_q8_1_kernel(const float* __restrict__ x, int ldx, const float* __restrict__ w, float eps, int n,
+                                     float* __restrict__ y, int ldy, BlkQ8_1* __restrict__ yq) {
+    __shared__ float red[32];
+    const float* xr = x + (size_t) blockIdx.x * ldx;
+    float* yr = y != nullptr ? y + (size_t) blockIdx.x * ldy : nullptr;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) ss += xr[i] * xr[i];
+    const float r = rsqrtf(block_sum(ss, red) / (float) n + eps);
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    BlkQ8_1* yqr = yq + (size_t) blockIdx.x * (n / 32);
+    for (int base = wid * 32; base < n; base += nw * 32) {
+        const int idx = base + lane;
+        const float v = xr[idx] * r * w[idx];
+        if (yr != nullptr) yr[idx] = v;
+        dflash_q8_1_store_warp(v, yqr + base / 32, lane);
+    }
+}
+
 // per head (blockIdx.x) of row blockIdx.y: rms over the head * w, then NeoX rope at position pos0 + row
 __global__ void head_norm_rope_kernel(float* __restrict__ v, int n_heads, const float* __restrict__ w, float eps,
                                       int64_t pos0, float theta_base) {
     __shared__ float red[32];
     const int h = blockIdx.x, row = blockIdx.y, j = threadIdx.x;   // j < kHeadDim / 2
     float* p = v + ((size_t) row * n_heads + h) * kHeadDim;
+    const float x0 = p[j], x1 = p[j + kHeadDim / 2];
+    const float r = rsqrtf(block_sum(x0 * x0 + x1 * x1, red) / (float) kHeadDim + eps);
+    const float a = x0 * r * w[j], b = x1 * r * w[j + kHeadDim / 2];
+    const float theta = (float) (pos0 + row) * powf(theta_base, -2.0f * (float) j / (float) kHeadDim);
+    float sn, cs;
+    sincosf(theta, &sn, &cs);
+    p[j] = a * cs - b * sn;
+    p[j + kHeadDim / 2] = a * sn + b * cs;
+}
+
+// fused q + k head_norm_rope: grid (n_head + n_kv, B), kHeadDim / 2 threads
+__global__ void qk_norm_rope_kernel(float* __restrict__ q, int n_head, const float* __restrict__ qw,
+                                    float* __restrict__ k, int n_kv, const float* __restrict__ kw,
+                                    float eps, int64_t pos0, float theta_base) {
+    __shared__ float red[32];
+    const bool is_q = (int) blockIdx.x < n_head;
+    const int h = is_q ? (int) blockIdx.x : (int) blockIdx.x - n_head;
+    const int nh = is_q ? n_head : n_kv, row = blockIdx.y, j = threadIdx.x;
+    float* p = (is_q ? q : k) + ((size_t) row * nh + h) * kHeadDim;
+    const float* w = is_q ? qw : kw;
     const float x0 = p[j], x1 = p[j + kHeadDim / 2];
     const float r = rsqrtf(block_sum(x0 * x0 + x1 * x1, red) / (float) kHeadDim + eps);
     const float a = x0 * r * w[j], b = x1 * r * w[j + kHeadDim / 2];
@@ -152,6 +237,32 @@ __global__ void conv_kernel(const float* __restrict__ x, const float* __restrict
     }
 }
 
+// fused conv (side 0) + q8_1 across grid (E / 256, B), 256 threads
+__global__ void conv_q8_1_kernel(const float* __restrict__ x, const float* __restrict__ c, int ldc,
+                                 const float* __restrict__ base, int E, int taps, int group,
+                                 float* __restrict__ out, BlkQ8_1* __restrict__ yq) {
+    const int t = blockIdx.y, e = blockIdx.x * 256 + threadIdx.x, ng = E / group;
+    const float* ct = c + (size_t) t * ldc;
+    float acc = 0.0f;
+    for (int tap = 0; tap < taps && tap <= t; ++tap)
+        acc += (ct[tap * ng + e / group] + base[(size_t) tap * E + e]) * x[(size_t) (t - tap) * E + e];
+    if (out != nullptr) out[(size_t) t * E + e] = acc;
+    dflash_q8_1_store_warp(acc, yq + (size_t) t * (E / 32) + blockIdx.x * 8 + (threadIdx.x >> 5), threadIdx.x & 31);
+}
+
+// fused conv (side 1) + add across grid (E / 256, B), 256 threads
+__global__ void conv_add_kernel(const float* __restrict__ x, const float* __restrict__ c, int ldc,
+                                const float* __restrict__ base, int E, int taps, int group,
+                                float* __restrict__ h) {
+    const int t = blockIdx.y, e = blockIdx.x * 256 + threadIdx.x, ng = E / group;
+    const float* ct = c + (size_t) t * ldc + (size_t) taps * ng;
+    const float* bs = base + (size_t) taps * E;
+    float acc = 0.0f;
+    for (int tap = 0; tap < taps && tap <= t; ++tap)
+        acc += (ct[tap * ng + e / group] + bs[(size_t) tap * E + e]) * x[(size_t) (t - tap) * E + e];
+    h[(size_t) t * E + e] += acc;
+}
+
 __global__ void add_kernel(float* __restrict__ h, const float* __restrict__ a, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) h[i] += a[i];
@@ -163,6 +274,16 @@ __global__ void silu_mul_kernel(const float* __restrict__ g, const float* __rest
         const float x = g[i];
         o[i] = x / (1.0f + __expf(-x)) * u[i];
     }
+}
+
+// fused silu_mul + q8_1 (n % 256 == 0, 256 threads)
+__global__ void silu_mul_q8_1_kernel(const float* __restrict__ g, const float* __restrict__ u,
+                                     float* __restrict__ o, BlkQ8_1* __restrict__ yq) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    const float x = g[i];
+    const float v = x / (1.0f + __expf(-x)) * u[i];
+    if (o != nullptr) o[i] = v;
+    dflash_q8_1_store_warp(v, yq + (size_t) i / 32, threadIdx.x & 31);
 }
 
 // the context's K / V rows (positions pos0 + r) into a layer's ring (FP16), kvd values a row
@@ -391,7 +512,7 @@ __global__ void __launch_bounds__(256) attn_split_kernel(const float* __restrict
 
 // block (head, row), kHeadDim threads: the splits' partials of that query into its attention output
 __global__ void attn_merge_kernel(const float* __restrict__ part, int splits, int rows, int n_head, int n_kv,
-                                  float* __restrict__ out) {
+                                  float* __restrict__ out, BlkQ8_1* __restrict__ aq = nullptr) {
     const int h = blockIdx.x, i = blockIdx.y, d = threadIdx.x, G = n_head / n_kv;
     const int kvh = h / G, q = (h % G) * rows + i;
     float M = -INFINITY;
@@ -405,7 +526,9 @@ __global__ void attn_merge_kernel(const float* __restrict__ part, int splits, in
             L += f * P[1];
             a += f * P[2 + d];
         }
-    out[((size_t) i * n_head + h) * kHeadDim + d] = L > 0.0f ? a / L : 0.0f;
+    const float v = L > 0.0f ? a / L : 0.0f;
+    if (out != nullptr) out[((size_t) i * n_head + h) * kHeadDim + d] = v;
+    if (aq != nullptr) dflash_q8_1_store_warp(v, aq + ((size_t) i * n_head + h) * (kHeadDim / 32) + (d >> 5), d & 31);
 }
 
 // the top k of each row (descending; ties by the lower id) in two steps: each of kTopKSlices blocks takes a slice
@@ -1213,8 +1336,12 @@ bool GlmDflash::inject(int64_t lo, int64_t hi, cudaStream_t s, std::string& err)
             err = "glm dflash: fc";
             return false;
         }
-        rms_rows_kernel<<<n, 256, 0, s>>>(m.g, m.E, m.enc_norm, m.eps, m.E, m.gn, m.E);
-        gf::quantize_q8_1(m.gn, m.gq, n * m.E, s);
+        if (dflash_fused_on() && !dflash_dump_on() && m.E % 256 == 0) {
+            rms_rows_q8_1_kernel<<<n, 256, 0, s>>>(m.g, m.E, m.enc_norm, m.eps, m.E, m.gn, m.E, (BlkQ8_1*) m.gq);
+        } else {
+            rms_rows_kernel<<<n, 256, 0, s>>>(m.g, m.E, m.enc_norm, m.eps, m.E, m.gn, m.E);
+            gf::quantize_q8_1(m.gn, m.gq, n * m.E, s);
+        }
         for (int il = 0; il < m.n_layer; ++il) {
             const auto& Ly = m.L[(size_t) il];
             if (!mv_cols({Ly.k.w, m.gq, xf_for(Ly.k.type, m.gn), m.kc, nullptr, 1.0f, Ly.k.type, m.E, kvd}, n,
@@ -1301,68 +1428,121 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
             return false;
         }
     }
+    const bool fused = dflash_fused_on() && !dflash_dump_on();
+    const bool can_e = fused && (E % 256 == 0);
     for (int il = 0; il < m.n_layer; ++il) {
         const auto& Ly = m.L[(size_t) il];
         // attention
-        rms_rows_kernel<<<B, 256, 0, s>>>(m.h, E, Ly.attn_norm, m.eps, E, m.x, E);
-        if (il == 0) dump("h0", m.h, (size_t) B * E, s), dump("x0", m.x, (size_t) B * E, s);
-        gf::quantize_q8_1(m.x, m.xq, B * E, s);
+        if (can_e) {
+            rms_rows_q8_1_kernel<<<B, 256, 0, s>>>(m.h, E, Ly.attn_norm, m.eps, E, m.x, E, (BlkQ8_1*) m.xq);
+        } else {
+            rms_rows_kernel<<<B, 256, 0, s>>>(m.h, E, Ly.attn_norm, m.eps, E, m.x, E);
+            if (il == 0) dump("h0", m.h, (size_t) B * E, s), dump("x0", m.x, (size_t) B * E, s);
+            gf::quantize_q8_1(m.x, m.xq, B * E, s);
+        }
         gf::MvJob jc = cols(job(Ly.attn_conv, m.xq, m.x, m.cbuf), B, m.q8(E), cd);
         if (!gf::mv(&jc, 1, s)) { err = "glm dflash: attn conv proj"; return false; }
-        conv_kernel<<<B, 256, 0, s>>>(m.x, m.cbuf, cd, Ly.attn_base, 0, E, m.taps, m.group, m.xc);
-        if (il == 0) dump("c0", m.cbuf, (size_t) B * cd, s), dump("xc0", m.xc, (size_t) B * E, s);
-        gf::quantize_q8_1(m.xc, m.xq, B * E, s);
+        if (can_e) {
+            const bool need_qkv_xf = xf_for(Ly.q.type, m.xc) != nullptr || xf_for(Ly.k.type, m.xc) != nullptr ||
+                                     xf_for(Ly.v.type, m.xc) != nullptr;
+            conv_q8_1_kernel<<<dim3(E / 256, B), 256, 0, s>>>(m.x, m.cbuf, cd, Ly.attn_base, E, m.taps, m.group,
+                                                             need_qkv_xf ? m.xc : nullptr, (BlkQ8_1*) m.xq);
+        } else {
+            conv_kernel<<<B, 256, 0, s>>>(m.x, m.cbuf, cd, Ly.attn_base, 0, E, m.taps, m.group, m.xc);
+            if (il == 0) dump("c0", m.cbuf, (size_t) B * cd, s), dump("xc0", m.xc, (size_t) B * E, s);
+            gf::quantize_q8_1(m.xc, m.xq, B * E, s);
+        }
         gf::MvJob j3[3] = {cols(job(Ly.q, m.xq, m.xc, m.q), B, m.q8(E), qd),
                            cols(job(Ly.k, m.xq, m.xc, m.kb), B, m.q8(E), kvd),
                            cols(job(Ly.v, m.xq, m.xc, m.vb), B, m.q8(E), kvd)};
         if (!gf::mv(j3, 3, s)) { err = "glm dflash: q / k / v"; return false; }
-        head_norm_rope_kernel<<<dim3(m.n_head, B), kHeadDim / 2, 0, s>>>(m.q, m.n_head, Ly.q_norm, m.eps, n_past,
-                                                                          m.rope_base);
-        head_norm_rope_kernel<<<dim3(m.n_kv, B), kHeadDim / 2, 0, s>>>(m.kb, m.n_kv, Ly.k_norm, m.eps, n_past,
-                                                                        m.rope_base);
-        if (il == 0) dump("q0", m.q, (size_t) B * qd, s), dump("k0", m.kb, (size_t) B * kvd, s), dump("v0", m.vb, (size_t) B * kvd, s);
+        if (fused) {
+            qk_norm_rope_kernel<<<dim3(m.n_head + m.n_kv, B), kHeadDim / 2, 0, s>>>(
+                m.q, m.n_head, Ly.q_norm, m.kb, m.n_kv, Ly.k_norm, m.eps, n_past, m.rope_base);
+        } else {
+            head_norm_rope_kernel<<<dim3(m.n_head, B), kHeadDim / 2, 0, s>>>(m.q, m.n_head, Ly.q_norm, m.eps, n_past,
+                                                                              m.rope_base);
+            head_norm_rope_kernel<<<dim3(m.n_kv, B), kHeadDim / 2, 0, s>>>(m.kb, m.n_kv, Ly.k_norm, m.eps, n_past,
+                                                                            m.rope_base);
+            if (il == 0) dump("q0", m.q, (size_t) B * qd, s), dump("k0", m.kb, (size_t) B * kvd, s), dump("v0", m.vb, (size_t) B * kvd, s);
+        }
         const size_t lay = (size_t) il * m.ring * kvd;
         if (m.inj_pending) cudaStreamWaitEvent(s, m.ev_kv[(size_t) il], 0);   // (this layer's context rows: inject)
         if (split) {
             attn_split_kernel<<<dim3(m.n_kv, splits), 256, 0, s>>>(m.q, m.Kr + lay, m.Vr + lay, m.kv_pos, m.kb, m.vb,
                                                                   B, m.n_head, m.n_kv, n_past, m.ring, m.window, scale,
                                                                   per_split, m.attn_part);
-            attn_merge_kernel<<<dim3(m.n_head, B), kHeadDim, 0, s>>>(m.attn_part, splits, B, m.n_head, m.n_kv, m.a);
+            const bool need_o_xf = xf_for(Ly.o.type, m.a) != nullptr;
+            attn_merge_kernel<<<dim3(m.n_head, B), kHeadDim, 0, s>>>(
+                m.attn_part, splits, B, m.n_head, m.n_kv, (!fused || need_o_xf) ? m.a : nullptr,
+                fused ? (BlkQ8_1*) m.aq : nullptr);
+            if (!fused) {
+                if (il == 0) dump("a0", m.a, (size_t) B * qd, s);
+                gf::quantize_q8_1(m.a, m.aq, B * qd, s);
+            }
         } else {
             attn_kernel<<<dim3(m.n_head, B), kHeadDim, smem, s>>>(m.q, m.Kr + lay, m.Vr + lay, m.kv_pos, m.kb, m.vb,
                                                                   B, m.n_head, m.n_kv, n_past, m.ring, m.window, scale,
                                                                   m.a);
+            if (il == 0) dump("a0", m.a, (size_t) B * qd, s);
+            gf::quantize_q8_1(m.a, m.aq, B * qd, s);
         }
-        if (il == 0) dump("a0", m.a, (size_t) B * qd, s);
-        gf::quantize_q8_1(m.a, m.aq, B * qd, s);
         gf::MvJob jo = cols(job(Ly.o, m.aq, m.a, m.o), B, m.q8(qd), E);
         if (!gf::mv(&jo, 1, s)) { err = "glm dflash: attn output"; return false; }
-        conv_kernel<<<B, 256, 0, s>>>(m.o, m.cbuf, cd, Ly.attn_base, 1, E, m.taps, m.group, m.xc);
-        if (il == 0) dump("o0", m.o, (size_t) B * E, s), dump("oc0", m.xc, (size_t) B * E, s);
-        add_kernel<<<(B * E + 255) / 256, 256, 0, s>>>(m.h, m.xc, B * E);
+        if (can_e) {
+            conv_add_kernel<<<dim3(E / 256, B), 256, 0, s>>>(m.o, m.cbuf, cd, Ly.attn_base, E, m.taps, m.group, m.h);
+        } else {
+            conv_kernel<<<B, 256, 0, s>>>(m.o, m.cbuf, cd, Ly.attn_base, 1, E, m.taps, m.group, m.xc);
+            if (il == 0) dump("o0", m.o, (size_t) B * E, s), dump("oc0", m.xc, (size_t) B * E, s);
+            add_kernel<<<(B * E + 255) / 256, 256, 0, s>>>(m.h, m.xc, B * E);
+        }
         // feed-forward
-        rms_rows_kernel<<<B, 256, 0, s>>>(m.h, E, Ly.ffn_norm, m.eps, E, m.x, E);
-        gf::quantize_q8_1(m.x, m.xq, B * E, s);
+        if (can_e) {
+            rms_rows_q8_1_kernel<<<B, 256, 0, s>>>(m.h, E, Ly.ffn_norm, m.eps, E, m.x, E, (BlkQ8_1*) m.xq);
+        } else {
+            rms_rows_kernel<<<B, 256, 0, s>>>(m.h, E, Ly.ffn_norm, m.eps, E, m.x, E);
+            gf::quantize_q8_1(m.x, m.xq, B * E, s);
+        }
         gf::MvJob jf = cols(job(Ly.ffn_conv, m.xq, m.x, m.cbuf), B, m.q8(E), cd);
         if (!gf::mv(&jf, 1, s)) { err = "glm dflash: ffn conv proj"; return false; }
-        conv_kernel<<<B, 256, 0, s>>>(m.x, m.cbuf, cd, Ly.ffn_base, 0, E, m.taps, m.group, m.xc);
-        gf::quantize_q8_1(m.xc, m.xq, B * E, s);
+        if (can_e) {
+            const bool need_gu_xf = xf_for(Ly.gate.type, m.xc) != nullptr || xf_for(Ly.up.type, m.xc) != nullptr;
+            conv_q8_1_kernel<<<dim3(E / 256, B), 256, 0, s>>>(m.x, m.cbuf, cd, Ly.ffn_base, E, m.taps, m.group,
+                                                             need_gu_xf ? m.xc : nullptr, (BlkQ8_1*) m.xq);
+        } else {
+            conv_kernel<<<B, 256, 0, s>>>(m.x, m.cbuf, cd, Ly.ffn_base, 0, E, m.taps, m.group, m.xc);
+            gf::quantize_q8_1(m.xc, m.xq, B * E, s);
+        }
         gf::MvJob j2[2] = {cols(job(Ly.gate, m.xq, m.xc, m.gt), B, m.q8(E), m.n_ff),
                            cols(job(Ly.up, m.xq, m.xc, m.up), B, m.q8(E), m.n_ff)};
         if (!gf::mv(j2, 2, s)) { err = "glm dflash: ffn gate / up"; return false; }
-        silu_mul_kernel<<<(B * m.n_ff + 255) / 256, 256, 0, s>>>(m.gt, m.up, B * m.n_ff, m.act);
-        gf::quantize_q8_1(m.act, m.actq, B * m.n_ff, s);
+        if (fused && (B * m.n_ff) % 256 == 0) {
+            const bool need_dn_xf = xf_for(Ly.down.type, m.act) != nullptr;
+            silu_mul_q8_1_kernel<<<(B * m.n_ff) / 256, 256, 0, s>>>(m.gt, m.up, need_dn_xf ? m.act : nullptr,
+                                                                    (BlkQ8_1*) m.actq);
+        } else {
+            silu_mul_kernel<<<(B * m.n_ff + 255) / 256, 256, 0, s>>>(m.gt, m.up, B * m.n_ff, m.act);
+            gf::quantize_q8_1(m.act, m.actq, B * m.n_ff, s);
+        }
         gf::MvJob jd = cols(job(Ly.down, m.actq, m.act, m.o), B, m.q8(m.n_ff), E);
         if (!gf::mv(&jd, 1, s)) { err = "glm dflash: ffn down"; return false; }
-        conv_kernel<<<B, 256, 0, s>>>(m.o, m.cbuf, cd, Ly.ffn_base, 1, E, m.taps, m.group, m.xc);
-        add_kernel<<<(B * E + 255) / 256, 256, 0, s>>>(m.h, m.xc, B * E);
-        if (il == 0) dump("l0", m.h, (size_t) B * E, s);
+        if (can_e) {
+            conv_add_kernel<<<dim3(E / 256, B), 256, 0, s>>>(m.o, m.cbuf, cd, Ly.ffn_base, E, m.taps, m.group, m.h);
+        } else {
+            conv_kernel<<<B, 256, 0, s>>>(m.o, m.cbuf, cd, Ly.ffn_base, 1, E, m.taps, m.group, m.xc);
+            add_kernel<<<(B * E + 255) / 256, 256, 0, s>>>(m.h, m.xc, B * E);
+            if (il == 0) dump("l0", m.h, (size_t) B * E, s);
+        }
     }
     m.inj_pending = false;
     // the mask rows' final norm, the target's head, the selector's gate, the candidates and the walk
     const int n = B - 1;
-    rms_rows_kernel<<<n, 256, 0, s>>>(m.h + E, E, m.out_norm, m.eps, E, m.x, E);
-    gf::quantize_q8_1(m.x, m.xq, n * E, s);
+    if (can_e) {
+        rms_rows_q8_1_kernel<<<n, 256, 0, s>>>(m.h + E, E, m.out_norm, m.eps, E, m.x, E, (BlkQ8_1*) m.xq);
+    } else {
+        rms_rows_kernel<<<n, 256, 0, s>>>(m.h + E, E, m.out_norm, m.eps, E, m.x, E);
+        gf::quantize_q8_1(m.x, m.xq, n * E, s);
+    }
     // the head split (split_head): the helper's columns there while this half runs here, each side its slices' top k
     Impl::HeadSplit& hs = m.hs;
     const int slice = (m.V + kTopKSlices - 1) / kTopKSlices;
