@@ -390,6 +390,7 @@ bool Glm5Model::win_alloc(int tmax, std::string& err) {
         W.scr_h[8] = 0xFF00u | (0x00FFu << 16);
         W.scr_h[9] = 0x00FFu | (0xFF00u << 16);
         cudaMemcpy(W.scr + 8, W.scr_h + 8, 2 * sizeof(unsigned int), cudaMemcpyHostToDevice);
+        cudaMemset(W.scr + 12, 0, sizeof(unsigned int));
     }
     if (W.fetch_s == nullptr) {
 #if !defined(MAYA_USE_HIP)
@@ -919,6 +920,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                 rw.reset_scr = (part == 0);
                 rw.t0 = t0;
                 rw.T = T;
+                rw.parx_done = W.scr != nullptr ? W.scr + 12 : nullptr;
                 gf::moe_route_win(rw, s);
                 F->expected += T;
             } else {

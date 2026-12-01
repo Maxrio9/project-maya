@@ -539,6 +539,7 @@ struct MoeRouteWin {
     int* scr_eid = nullptr;
     bool reset_scr = false;
     int t0 = 0, T = 0;
+    unsigned int* parx_done = nullptr;          // device uint scratch (zero-init) for overlapped rq->x copy
 };
 void moe_route_win(const MoeRouteWin& a, cudaStream_t s);
 

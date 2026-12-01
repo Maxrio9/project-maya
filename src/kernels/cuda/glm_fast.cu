@@ -4765,12 +4765,33 @@ struct RouteWinArgs {
     int pcie_scratch_min_freq;
     int pcie_pct;
     int pcie_promo_cap;
+    unsigned int* parx_done;
+    int par_x;
 };
 
 __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(const MAYA_GRID_CONSTANT RouteWinArgs a) {
     const int tid = threadIdx.x, lane = tid & 31;
+    if (a.par_x && (int) blockIdx.x >= 1 && (int) blockIdx.x <= a.T) {
+        const int ti = (int) blockIdx.x - 1;
+        const int t = a.t0 + ti;
+        const unsigned int seq_t = *a.md.seq + (unsigned int) (ti + 1);
+        MoeRequest* const rq = ring_entry(a.md.ring, seq_t, a.md.ring_n, a.md.ring_stride);
+        const float* const xt = a.x + (size_t) t * a.n_embd;
+        if ((((uintptr_t) rq->x | (uintptr_t) xt) & 15u) == 0u && (a.n_embd & 3) == 0) {
+            float4* const d4 = (float4*) rq->x;
+            const float4* const s4 = (const float4*) xt;
+            const int n4 = a.n_embd >> 2;
+            for (int e = tid; e < n4; e += ROUTE_THREADS) d4[e] = s4[e];
+        } else {
+            for (int e = tid; e < a.n_embd; e += ROUTE_THREADS) rq->x[e] = xt[e];
+        }
+        __threadfence_system();
+        __syncthreads();
+        if (tid == 0) atomicAdd(a.parx_done, 1u);
+        return;
+    }
     if (blockIdx.x > 0) {
-        const int idx = (int) blockIdx.x - 1;
+        const int idx = (int) blockIdx.x - 1 - (a.par_x ? a.T : 0);
         const int ti = idx / a.sh_blocks;
         const int bi = idx % a.sh_blocks;
         if (ti >= a.T) return;
@@ -4805,6 +4826,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
     __shared__ unsigned long long s_u_rtab[128], s_u_ptr[128];
     __shared__ unsigned long long s_sp[kSpares];
     __shared__ int s_scr_eid[16];
+    __shared__ int16_t s_eid_to_u[512];
     __shared__ unsigned int s_u, s_seq_base;
     __shared__ unsigned long long s_plan[8], s_fsrc[8], s_pp[8], s_cs[8];
     __shared__ unsigned int s_mask, s_fetch, s_promo, s_cpu;
@@ -4823,6 +4845,9 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
     }
     if (tid < kSpares) s_sp[tid] = spares[tid];
     if (tid >= 32 && tid < 48) s_scr_eid[tid - 32] = a.scr_eid != nullptr ? a.scr_eid[tid - 32] : -1;
+    if (E <= 512) {
+        for (int e = tid; e < E; e += ROUTE_THREADS) s_eid_to_u[e] = (int16_t) -1;
+    }
     __syncthreads();
 
     const size_t lk = (size_t) a.layer * E;
@@ -4900,16 +4925,31 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
                     continue;
                 const int e = s_w_ids[ti][i];
                 int u = 0;
-                while (u < nu && s_u_eid[u] != e) ++u;
-                if (u == nu) {
-                    s_u_eid[nu] = e;
-                    s_u_freq[nu] = 0;
-                    s_u_rc[nu] = 0u;
-                    s_u_rtab[nu] = s_w_rtab[ti][i];
-                    s_u_ptr[nu] = 0ull;
-                    s_u_promo[nu] = 0;
-                    s_u_claimed[nu] = 0;
-                    ++nu;
+                if (E <= 512) {
+                    u = (int) s_eid_to_u[e];
+                    if (u < 0) {
+                        u = nu++;
+                        s_eid_to_u[e] = (int16_t) u;
+                        s_u_eid[u] = e;
+                        s_u_freq[u] = 0;
+                        s_u_rc[u] = 0u;
+                        s_u_rtab[u] = s_w_rtab[ti][i];
+                        s_u_ptr[u] = 0ull;
+                        s_u_promo[u] = 0;
+                        s_u_claimed[u] = 0;
+                    }
+                } else {
+                    while (u < nu && s_u_eid[u] != e) ++u;
+                    if (u == nu) {
+                        s_u_eid[nu] = e;
+                        s_u_freq[nu] = 0;
+                        s_u_rc[nu] = 0u;
+                        s_u_rtab[nu] = s_w_rtab[ti][i];
+                        s_u_ptr[nu] = 0ull;
+                        s_u_promo[nu] = 0;
+                        s_u_claimed[nu] = 0;
+                        ++nu;
+                    }
                 }
                 ++s_u_freq[u];
                 if (s_w_cnt[ti][i] > s_u_rc[u]) s_u_rc[u] = s_w_cnt[ti][i];
@@ -5080,7 +5120,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
             }
             a.mfetch[8 * t + tid] = on ? s_fsrc[tid] : 0ull;
         }
-        if (s_cpu != 0u) {
+        if (!a.par_x && s_cpu != 0u) {
             const float* const xt = a.x + (size_t) t * a.n_embd;
             if ((((uintptr_t) rq->x | (uintptr_t) xt) & 15u) == 0u && (a.n_embd & 3) == 0) {
                 float4* const d4 = (float4*) rq->x;
@@ -5129,6 +5169,13 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
         __syncthreads();
     }
 
+    if (a.par_x) {
+        if (tid == 0) {
+            while (*(volatile unsigned int*) a.parx_done < (unsigned int) a.T) {}
+            *a.parx_done = 0u;
+        }
+        __syncthreads();
+    }
     if (tid == 0) {
         *a.md.seq = s_seq_base + (unsigned int) a.T;
         if (a.scr_used != nullptr) *a.scr_used = s_u;
@@ -8221,9 +8268,21 @@ void moe_route_win(const MoeRouteWin& in, cudaStream_t s) {
     a.pcie_promo_only = pcie_promo_only_env;
     a.pcie_scratch_min_freq = pcie_scratch_min_freq_env;
     a.pcie_pct = pcie_pct_env;
+    static const int parx_env = [] {
+        const char* v = getenv("MAYA_GLM_WIN_ROUTE_PARX");
+        return v != nullptr && std::atoi(v) != 0 ? 1 : 0;
+    }();
+    int sms = 0;
+    {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    }
     a.pcie_promo_cap = pcie_promo_cap_env;
+    a.parx_done = in.parx_done;
+    a.par_x = (a.global_route && parx_env && in.parx_done != nullptr && sms >= 1 + in.T + in.T * sh_blocks) ? 1 : 0;
     if (a.global_route)
-        moe_route_win_global_kernel<<<1 + in.T * sh_blocks, ROUTE_THREADS, 0, s>>>(a);
+        moe_route_win_global_kernel<<<1 + (a.par_x ? in.T : 0) + in.T * sh_blocks, ROUTE_THREADS, 0, s>>>(a);
     else
         moe_route_win_kernel<<<1 + in.T * sh_blocks, ROUTE_THREADS, 0, s>>>(a);
     launch_check("moe_route_win");
