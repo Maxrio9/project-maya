@@ -2941,9 +2941,10 @@ void x3_down_block(const X3Rows& R, const maya::kernels::cpu::Exl3Part& pd, int 
 // gate/up run holding its band, a band only the down runs holding its columns.  Each column's sums are the uncut
 // piece's, so the answers do not depend on the cut.  A job waits only for jobs claimed before it, which run, so the
 // pool cannot deadlock
-template <class GP, class GR, class DP, class DR, class BandOut>
-void x3_jobs(glmfast::Workers& pool, int n, int E, int FF, const GP& gu_prep, const GR& gu_rows, const DP& dn_prep,
-             const DR& dn_rows, const BandOut& out) {
+template <class GP, class GR, class DP, class DR, class BandOut, class ExpDone, class TailFn>
+void x3_jobs_tail(glmfast::Workers& pool, int n, int E, int FF, const GP& gu_prep, const GR& gu_rows,
+                  const DP& dn_prep, const DR& dn_rows, const BandOut& out, int tail_n,
+                  const ExpDone& on_exp_done, const TailFn& tail_fn) {
     constexpr int kRuns = 16;
     const int GQ = E / kX3GuIn, DQ = FF / kX3DnIn, DB = E / 128, GB = FF / 128;
     const int T = std::max(1, pool.active());
@@ -2956,13 +2957,13 @@ void x3_jobs(glmfast::Workers& pool, int n, int E, int FF, const GP& gu_prep, co
     const int CD = std::max(1, std::min({kRuns, DB, x3_oversub > 0 ? (x3_oversub * T + cd_den - 1) / cd_den : T / cd_den}));
     // run c of C over B bands holds the bands [B c / C, B (c + 1) / C); band k is in run ((k + 1) C - 1) / B
     const auto run_of = [](int k, int C, int B) { return (int) (((int64_t) (k + 1) * C - 1) / B); };
-    // the counters (a run's finished pieces) and flags (a piece's input prepared): caller-owned, cache-line padded
+    // the counters (a run's finished pieces, plus per-expert c_out) and flags (a piece's input prepared): cache-line padded
     struct alignas(64) PadAtomic {
         std::atomic<int> v;
     };
     static thread_local std::unique_ptr<PadAtomic[]> flags;
     static thread_local size_t n_flags = 0;
-    const size_t per = (size_t) (CG + CD + 2 * GQ + DQ), need = (size_t) n * per;
+    const size_t per = (size_t) (CG + CD + 2 * GQ + DQ + 1), need = (size_t) n * per;
     if (n_flags < need) {
         flags.reset(new PadAtomic[need]);
         n_flags = need;
@@ -2973,11 +2974,12 @@ void x3_jobs(glmfast::Workers& pool, int n, int E, int FF, const GP& gu_prep, co
     const auto c_dn = [&](int i, int c) -> std::atomic<int>& { return fl[(size_t) i * per + CG + c].v; };
     const auto f_gu = [&](int i, int r, int q) -> std::atomic<int>& { return fl[(size_t) i * per + CG + CD + r * GQ + q].v; };
     const auto f_dn = [&](int i, int q) -> std::atomic<int>& { return fl[(size_t) i * per + CG + CD + 2 * GQ + q].v; };
+    const auto c_out = [&](int i) -> std::atomic<int>& { return fl[(size_t) i * per + CG + CD + 2 * GQ + DQ].v; };
     const auto spin = [](const std::atomic<int>& v, int want) {
         while (v.load(std::memory_order_acquire) < want) glmfast::cpu_relax();
     };
     const int a = n * 2 * GQ * CG, b = a + n * DQ * CD;
-    pool.run(b, [&](int job) {
+    pool.run(b + tail_n, [&](int job) {
         if (job < a) {
             const int c = x3_oversub > 0 ? (job / (2 * GQ) % CG) : (job % CG);
             const int q = x3_oversub > 0 ? (job % GQ) : (job / CG % GQ);
@@ -2991,7 +2993,7 @@ void x3_jobs(glmfast::Workers& pool, int n, int E, int FF, const GP& gu_prep, co
             }
             gu_rows(i, r, q, 128 * (GB * c / CG), 128 * (GB * (c + 1) / CG));
             c_gu(i, c).fetch_add(1, std::memory_order_release);
-        } else {
+        } else if (job < b) {
             const int j2 = job - a;
             const int c = x3_oversub > 0 ? (j2 / DQ % CD) : (j2 % CD);
             const int q = x3_oversub > 0 ? (j2 % DQ) : (j2 / CD % DQ);
@@ -3008,9 +3010,20 @@ void x3_jobs(glmfast::Workers& pool, int n, int E, int FF, const GP& gu_prep, co
             dn_rows(i, q, 128 * k0, 128 * k1);
             if (c_dn(i, c).fetch_add(1, std::memory_order_acq_rel) + 1 == DQ) {
                 for (int k = k0; k < k1; ++k) out(i, k);
+                if (tail_n > 0 && c_out(i).fetch_add(1, std::memory_order_acq_rel) + 1 == CD) {
+                    on_exp_done(i);
+                }
             }
+        } else {
+            tail_fn(job - b);
         }
     });
+}
+
+template <class GP, class GR, class DP, class DR, class BandOut>
+void x3_jobs(glmfast::Workers& pool, int n, int E, int FF, const GP& gu_prep, const GR& gu_rows, const DP& dn_prep,
+             const DR& dn_rows, const BandOut& out) {
+    x3_jobs_tail(pool, n, E, FF, gu_prep, gu_rows, dn_prep, dn_rows, out, 0, [](int) {}, [](int) {});
 }
 }  // namespace
 
@@ -3558,14 +3571,25 @@ void Glm5Model::win_cpu_merged(int il, int nb, const gf::MoeRequest* const* rq, 
     const size_t x3_per = X3Rows::floats(n_embd, n_ff);
     const auto x3_rows = [&](int e) { return X3Rows{C.x3.data() + (size_t) e * x3_per, n_embd, n_ff}; };
     const auto x3_p = [&](int u, int r) { return x3_part(ublob[u], Ly.xl, r, n_embd, n_ff); };
-    const auto run_half_x3 = [&](int h, glmfast::Workers& pool) {
+    static const bool fuse_combine = [] {
+        const char* v = getenv("MAYA_GLM_WIN_FUSE_COMBINE");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    const bool fused_comb = fuse_combine && own && Ly.exl3 && nb >= 2 && nh[0] > 0 && F->cpu_pool != nullptr;
+    struct alignas(64) TokRem {
+        std::atomic<int> v;
+    };
+    TokRem tok_rem[kWinMax];
+    if (fused_comb)
+        for (int j = 0; j < nb; ++j) tok_rem[j].v.store(ne[j], std::memory_order_relaxed);
+    const auto run_half_x3 = [&](int h, glmfast::Workers& pool, bool with_tail) {
         const int* hu = half[h];
         const int n = nh[h];
         if (n == 0) return;
         const auto ents = [&](int u, X3Rows* R) {
             for (int k = 0; k < u_n[u]; ++k) R[k] = x3_rows(u_ent[u][k]);
         };
-        x3_jobs(pool, n, n_embd, n_ff, [&](int i, int r, int q) {
+        x3_jobs_tail(pool, n, n_embd, n_ff, [&](int i, int r, int q) {
             const int u = hu[i];
             X3Rows R[kWinMax] = {};
             const float* x[kWinMax];
@@ -3591,45 +3615,59 @@ void Glm5Model::win_cpu_merged(int il, int nb, const gf::MoeRequest* const* rq, 
         }, [&](int i, int b) {
             const int u = hu[i];
             for (int k = 0; k < u_n[u]; ++k) x3_down_block(x3_rows(u_ent[u][k]), x3_p(u, 2), b);
+        }, with_tail ? nb : 0, [&](int i) {
+            const int u = hu[i];
+            for (int k = 0; k < u_n[u]; ++k)
+                tok_rem[u_ent[u][k] / 8].v.fetch_sub(1, std::memory_order_release);
+        }, [&](int j) {
+            while (tok_rem[j].v.load(std::memory_order_acquire) > 0) glmfast::cpu_relax();
+            float* out = ans[j]->part;
+            const float* dn[8];
+            for (int i = 0; i < ne[j]; ++i) dn[i] = x3_rows(ent[j][i]).dn();
+            maya::kernels::cpu::exl3_cpu_combine_weighted(n_embd, ne[j], w[j], dn, out);
+            std::atomic_thread_fence(std::memory_order_release);
+            ans[j]->seq = seq[j];
         });
     };
     // half 1 on the second lane, half 0 here on the first lane's pool (its thread is idle: no window token is queued)
     if (own) {
-        if (Ly.exl3) run_half_x3(0, *F->cpu_pool);
+        if (Ly.exl3) run_half_x3(0, *F->cpu_pool, fused_comb);
         else run_half(0, *F->cpu_pool);
     } else {
         std::atomic<int> done{0};
         const std::function<void(glmfast::Workers&)> fn1 = [&](glmfast::Workers& pool) {
-            if (Ly.exl3) run_half_x3(1, pool);
+            if (Ly.exl3) run_half_x3(1, pool, false);
             else run_half(1, pool);
         };
         FastState::WinLane::Job j1;
         j1.fn = &fn1;
         j1.done = &done;
         F->win_lane[1]->push(j1);
-        if (Ly.exl3) run_half_x3(0, *F->win_lane[0]->pool);
+        if (Ly.exl3) run_half_x3(0, *F->win_lane[0]->pool, false);
         else run_half(0, *F->win_lane[0]->pool);
         while (done.load(std::memory_order_acquire) == 0) cpu_relax();
     }
-    if (nb >= 2 && own && F->cpu_pool != nullptr) {
-        F->cpu_pool->run(nb, [&](int j) {
-            float* out = ans[j]->part;
-            const float* dn[8];
-            for (int i = 0; i < ne[j]; ++i)
-                dn[i] = Ly.exl3 ? x3_rows(ent[j][i]).dn() : C.dn.data() + (size_t) ent[j][i] * n_embd;
-            maya::kernels::cpu::exl3_cpu_combine_weighted(n_embd, ne[j], w[j], dn, out);
-        });
-    } else {
-        for (int j = 0; j < nb; ++j) {
-            float* out = ans[j]->part;
-            const float* dn[8];
-            for (int i = 0; i < ne[j]; ++i)
-                dn[i] = Ly.exl3 ? x3_rows(ent[j][i]).dn() : C.dn.data() + (size_t) ent[j][i] * n_embd;
-            maya::kernels::cpu::exl3_cpu_combine_weighted(n_embd, ne[j], w[j], dn, out);
+    if (!fused_comb) {
+        if (nb >= 2 && own && F->cpu_pool != nullptr) {
+            F->cpu_pool->run(nb, [&](int j) {
+                float* out = ans[j]->part;
+                const float* dn[8];
+                for (int i = 0; i < ne[j]; ++i)
+                    dn[i] = Ly.exl3 ? x3_rows(ent[j][i]).dn() : C.dn.data() + (size_t) ent[j][i] * n_embd;
+                maya::kernels::cpu::exl3_cpu_combine_weighted(n_embd, ne[j], w[j], dn, out);
+            });
+        } else {
+            for (int j = 0; j < nb; ++j) {
+                float* out = ans[j]->part;
+                const float* dn[8];
+                for (int i = 0; i < ne[j]; ++i)
+                    dn[i] = Ly.exl3 ? x3_rows(ent[j][i]).dn() : C.dn.data() + (size_t) ent[j][i] * n_embd;
+                maya::kernels::cpu::exl3_cpu_combine_weighted(n_embd, ne[j], w[j], dn, out);
+            }
         }
+        std::atomic_thread_fence(std::memory_order_release);
+        for (int j = 0; j < nb; ++j) ans[j]->seq = seq[j];
     }
-    std::atomic_thread_fence(std::memory_order_release);
-    for (int j = 0; j < nb; ++j) ans[j]->seq = seq[j];
     F->cpu_experts.fetch_add((uint64_t) nu, std::memory_order_relaxed);
     F->cpu_routes.fetch_add((uint64_t) nb, std::memory_order_relaxed);
     F->cpu_us.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
