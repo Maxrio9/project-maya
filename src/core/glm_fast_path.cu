@@ -2821,15 +2821,19 @@ constexpr int kX3GuIn = 256, kX3DnIn = 128;
 struct X3Rows {
     float* p;
     int E, FF;
+    static int gu_stride(int FF) { return FF + 16; }
+    static int dp_stride(int E) { return E + 16; }
     static size_t floats(int E, int FF) {
-        return 3 * (size_t) E + FF + 2 * (size_t) (E / kX3GuIn) * FF + (size_t) (FF / kX3DnIn) * E +
-               2 * (size_t) (E / 128) + (size_t) FF / 128;
+        return 3 * (size_t) E + FF + 2 * (size_t) (E / kX3GuIn) * gu_stride(FF) +
+               (size_t) (FF / kX3DnIn) * dp_stride(E) + 2 * (size_t) (E / 128) + (size_t) FF / 128;
     }
     float* x(int r) const { return p + (size_t) r * E; }
     float* xd() const { return p + 2 * (size_t) E; }
     float* dn() const { return p + 2 * (size_t) E + FF; }
-    float* gu(int r, int q) const { return p + 3 * (size_t) E + FF + ((size_t) r * (E / kX3GuIn) + q) * FF; }
-    float* dp(int q) const { return gu(2, 0) + (size_t) q * E; }
+    float* gu(int r, int q) const {
+        return p + 3 * (size_t) E + FF + ((size_t) r * (E / kX3GuIn) + q) * gu_stride(FF);
+    }
+    float* dp(int q) const { return gu(2, 0) + (size_t) q * dp_stride(E); }
     float* xsb(int r) const { return dp(FF / kX3DnIn) + (size_t) r * (E / 128); }
     float* xds() const { return xsb(2); }
 };
@@ -2888,7 +2892,7 @@ void x3_gate_up_block(const X3Rows& R, const maya::kernels::cpu::Exl3Part* pt, i
     namespace kc = maya::kernels::cpu;
     float y[2][128], a[128];
     for (int r = 0; r < 2; ++r) {
-        kc::exl3_cpu_sum_pieces_128(R.gu(r, 0) + (size_t) b * 128, (size_t) R.FF, R.E / kX3GuIn, a);
+        kc::exl3_cpu_sum_pieces_128(R.gu(r, 0) + (size_t) b * 128, (size_t) X3Rows::gu_stride(R.FF), R.E / kX3GuIn, a);
         double xs = 0.0;   // (exl3_cpu_prepare's sum)
         for (int k = 0; k < R.E / 128; ++k) xs += R.xsb(r)[k];
         kc::exl3_cpu_band_out(pt[r], a, (float) xs, b * 128, y[r]);
@@ -2926,7 +2930,7 @@ void x3_down_rows(const X3Rows* R, int n, const maya::kernels::cpu::Exl3Part& pd
 // band b of the down output from its pieces
 void x3_down_block(const X3Rows& R, const maya::kernels::cpu::Exl3Part& pd, int b) {
     float a[128];
-    maya::kernels::cpu::exl3_cpu_sum_pieces_128(R.dp(0) + (size_t) b * 128, (size_t) R.E, R.FF / kX3DnIn, a);
+    maya::kernels::cpu::exl3_cpu_sum_pieces_128(R.dp(0) + (size_t) b * 128, (size_t) X3Rows::dp_stride(R.E), R.FF / kX3DnIn, a);
     float s = 0.0f;
     for (int j = 0; j < R.FF / 128; ++j) s += R.xds()[j];
     maya::kernels::cpu::exl3_cpu_band_out(pd, a, s, b * 128, R.dn() + (size_t) b * 128);
