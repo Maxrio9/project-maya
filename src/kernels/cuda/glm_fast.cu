@@ -2934,28 +2934,50 @@ __global__ void __launch_bounds__(128) kda_prep_win_kernel(const MAYA_GRID_CONST
     __shared__ float sv[8][128];
     if (role < 3) {
         const int c = h * hd + tid;
-        const int hist = a.d_conv - 1;
-        float* st = a.conv_state + (size_t) role * d_inner * hist + (size_t) hist * c;
-        const float* w = a.conv_w[role] + (size_t) a.d_conv * c;
-        float st_r[4];
-        float w_r[5];
-        for (int tap = 0; tap < hist; ++tap) { st_r[tap] = st[tap]; w_r[tap] = w[tap]; }
-        w_r[hist] = w[hist];
-        for (int tok = 0; tok < n_tok; ++tok) {
-            const float xp = a.proj[role][(size_t) tok * d_inner + c];
-            float acc = 0.0f;
-            for (int tap = 0; tap < hist; ++tap) acc += w_r[tap] * st_r[tap];
-            acc += w_r[hist] * xp;
-            float y = acc / (1.0f + __expf(-acc));
-            for (int j = 0; j + 1 < hist; ++j) st_r[j] = st_r[j + 1];
-            st_r[hist - 1] = xp;
-            if (role < 2) {
-                const float ss = block_sum(y * y, sred);
-                y = y * rsqrtf(ss + 1e-6f);
+        if (a.d_conv == 4) {
+            float* st = a.conv_state + (size_t) role * d_inner * 3 + (size_t) 3 * c;
+            const float* w = a.conv_w[role] + (size_t) 4 * c;
+            float s0 = st[0], s1 = st[1], s2 = st[2];
+            const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
+            for (int tok = 0; tok < n_tok; ++tok) {
+                const float xp = a.proj[role][(size_t) tok * d_inner + c];
+                float acc = 0.0f;
+                acc += w0 * s0;
+                acc += w1 * s1;
+                acc += w2 * s2;
+                acc += w3 * xp;
+                float y = acc / (1.0f + __expf(-acc));
+                s0 = s1;
+                s1 = s2;
+                s2 = xp;
+                if (role < 2) {
+                    const float ss = block_sum(y * y, sred);
+                    y = y * rsqrtf(ss + 1e-6f);
+                }
+                a.out[role][(size_t) tok * d_inner + c] = y;
             }
-            a.out[role][(size_t) tok * d_inner + c] = y;
+            st[0] = s0;
+            st[1] = s1;
+            st[2] = s2;
+        } else {
+            const int hist = a.d_conv - 1;
+            float* st = a.conv_state + (size_t) role * d_inner * hist + (size_t) hist * c;
+            const float* w = a.conv_w[role] + (size_t) a.d_conv * c;
+            for (int tok = 0; tok < n_tok; ++tok) {
+                const float xp = a.proj[role][(size_t) tok * d_inner + c];
+                float acc = 0.0f;
+                for (int tap = 0; tap < hist; ++tap) acc += w[tap] * st[tap];
+                acc += w[hist] * xp;
+                float y = acc / (1.0f + __expf(-acc));
+                for (int j = 0; j + 1 < hist; ++j) st[j] = st[j + 1];
+                if (hist > 0) st[hist - 1] = xp;
+                if (role < 2) {
+                    const float ss = block_sum(y * y, sred);
+                    y = y * rsqrtf(ss + 1e-6f);
+                }
+                a.out[role][(size_t) tok * d_inner + c] = y;
+            }
         }
-        for (int j = 0; j < hist; ++j) st[j] = st_r[j];
         return;
     }
     const bool is_g1 = role < 7;
@@ -2973,16 +2995,22 @@ __global__ void __launch_bounds__(128) kda_prep_win_kernel(const MAYA_GRID_CONST
         for (int tok = 0; tok < 8; ++tok) acc[tok] = 0.0f;
         for (int j = lane; j < hd; j += 32) {
             const float wv = bf(wr[j]);
-            for (int tok = 0; tok < n_tok; ++tok) acc[tok] += wv * sv[tok][j];
+#pragma unroll
+            for (int tok = 0; tok < 8; ++tok) {
+                if (tok < n_tok) acc[tok] += wv * sv[tok][j];
+            }
         }
-        for (int tok = 0; tok < n_tok; ++tok) {
-            const float sum = warp_sum(acc[tok]);
-            if (lane == 0) {
-                if (is_g1) {
-                    const float v = sum + a.dt_bias[c];
-                    a.g1[(size_t) tok * d_inner + c] = a.lower_bound * dsigmoid(-v * a.ssm_a[h]);
-                } else {
-                    a.g2[(size_t) tok * d_inner + c] = sum;
+#pragma unroll
+        for (int tok = 0; tok < 8; ++tok) {
+            if (tok < n_tok) {
+                const float sum = warp_sum(acc[tok]);
+                if (lane == 0) {
+                    if (is_g1) {
+                        const float v = sum + a.dt_bias[c];
+                        a.g1[(size_t) tok * d_inner + c] = a.lower_bound * dsigmoid(-v * a.ssm_a[h]);
+                    } else {
+                        a.g2[(size_t) tok * d_inner + c] = sum;
+                    }
                 }
             }
         }
@@ -3017,7 +3045,6 @@ __global__ void __launch_bounds__(256) kda_rec_win_kernel(const float* __restric
             sk[t] = k[off + t];
             sdec[t] = __expf(g1[off + t]);
         }
-        const float b = 1.0f / (1.0f + expf(-beta_raw[(size_t) tok * n_head + h]));
         __syncthreads();
         float A = 0.0f;
 #pragma unroll
@@ -3029,7 +3056,10 @@ __global__ void __launch_bounds__(256) kda_rec_win_kernel(const float* __restric
         }
         sacc[half][j] = A;
         __syncthreads();
-        if (half == 0) sdel[j] = b * (v[off + j] - (sacc[0][j] + sacc[1][j]));
+        if (half == 0) {
+            const float b = 1.0f / (1.0f + expf(-beta_raw[(size_t) tok * n_head + h]));
+            sdel[j] = b * (v[off + j] - (sacc[0][j] + sacc[1][j]));
+        }
         __syncthreads();
         const float dl = sdel[j];
         float O = 0.0f;
@@ -3040,19 +3070,22 @@ __global__ void __launch_bounds__(256) kda_rec_win_kernel(const float* __restric
             reg[ii] = s2;
             O += s2 * sq[i];
         }
-        __syncthreads();
         sacc[half][j] = O;
         __syncthreads();
-        const float o = (sacc[0][j] + sacc[1][j]) * rsqrtf((float) HD);
-        float ss = half == 0 ? o * o : 0.0f;
-        ss = block_sum(ss, sred);
-        const float inv = rsqrtf(ss / (float) HD + eps);
+        float o = 0.0f;
         if (half == 0) {
+            o = (sacc[0][j] + sacc[1][j]) * rsqrtf((float) HD);
+            const float oo = warp_sum(o * o);
+            if (lane == 0) sred[t >> 5] = oo;
+        }
+        __syncthreads();
+        if (half == 0) {
+            const float ss = ((sred[0] + sred[1]) + sred[2]) + sred[3];
+            const float inv = rsqrtf(ss / (float) HD + eps);
             const float gv = o * inv * nw * dsigmoid(g2[off + j]);
             auto* out_q8 = (block_q8_1*) (out_bytes + (size_t) tok * out_stride_bytes);
             q8_1_store_warp(gv, out_q8 + h * (HD / 32) + (j >> 5), lane);
         }
-        if (tok + 1 < n_tok) __syncthreads();
     }
 #pragma unroll
     for (int ii = 0; ii < 64; ++ii) Sh[(half * 64 + ii) * HD + j] = reg[ii];
