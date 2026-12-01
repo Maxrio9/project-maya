@@ -4864,11 +4864,11 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
 
     const size_t lk = (size_t) a.layer * E;
     const int win_n = a.t0 + a.T;
-    const bool use_parw = a.par_w && E <= 512 && a.T <= kRouteWarps && a.k <= 8 && s_bad == 0 &&
-                          !(a.md.dcnt != nullptr && ((s_seq_base & 4095u) + (unsigned int) a.T) >= 4096u);
+    const bool use_parw_p1 = a.par_w && E <= 512 && a.T >= 6 && a.T <= kRouteWarps && a.k <= 8 && s_bad == 0 &&
+                             !(a.md.dcnt != nullptr && ((s_seq_base & 4095u) + (unsigned int) a.T) >= 4096u);
 
     // Pass 1: top-k selection, weight normalization, VRAM/RAM table lookup & dcnt updates for all T tokens
-    if (!use_parw) {
+    if (!use_parw_p1) {
     for (int ti = 0; ti < a.T; ++ti) {
         const int t = a.t0 + ti;
         const unsigned int seq_t = s_seq_base + (unsigned int) (ti + 1);
@@ -5024,7 +5024,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
 
     // Pass 1.5: Window-global deduplication & PCIe/CPU assignment (ZERO CPU/PCIe duplicates!)
     if (tid == 0) {
-        if (use_parw) {
+        if (use_parw_p1) {
             int sticky = 0;
             for (int ti = 0; ti < a.T; ++ti) {
                 if (s_w_bad[ti] != 0) sticky = 1;
@@ -5131,7 +5131,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
     __syncthreads();
 
     // Pass 2: emit per-token plans, fetch lists (deduplicated), and host ring requests
-    const bool use_parw_p2 = use_parw && (s_bad == 0);
+    const bool use_parw_p2 = a.par_w && a.T <= kRouteWarps && a.k <= 8 && s_bad == 0;
     if (use_parw_p2) {
         if (tid == 0) {
             for (int ti = 0; ti < a.T; ++ti) {
