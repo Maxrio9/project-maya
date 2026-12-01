@@ -2999,13 +2999,12 @@ __device__ __forceinline__ void kda_rec_block(const float* __restrict__ q, const
     const int t = threadIdx.x, j = t & (HD - 1), half = t >> 7, lane = t & 31;
     __shared__ float sq[HD], sk[HD], sdec[HD], sdel[HD];
     __shared__ float sacc[2][HD];
-    __shared__ float sred[32];
+    __shared__ float sred[4];
     if (t < HD) {
         sq[t] = q[h * HD + t];
         sk[t] = k[h * HD + t];
         sdec[t] = __expf(g1[h * HD + t]);
     }
-    const float b = 1.0f / (1.0f + expf(-beta_raw[h]));
     __syncthreads();
     float* Sh = state + (size_t) h * HD * HD;
     float reg[64];
@@ -3019,7 +3018,10 @@ __device__ __forceinline__ void kda_rec_block(const float* __restrict__ q, const
     }
     sacc[half][j] = A;
     __syncthreads();
-    if (half == 0) sdel[j] = b * (v[h * HD + j] - (sacc[0][j] + sacc[1][j]));
+    if (half == 0) {
+        const float b = 1.0f / (1.0f + expf(-beta_raw[h]));
+        sdel[j] = b * (v[h * HD + j] - (sacc[0][j] + sacc[1][j]));
+    }
     __syncthreads();
     const float dl = sdel[j];
     float O = 0.0f;
@@ -3030,16 +3032,19 @@ __device__ __forceinline__ void kda_rec_block(const float* __restrict__ q, const
         Sh[i * HD + j] = s2;
         O += s2 * sq[i];
     }
-    __syncthreads();
     if (out == nullptr) return;   // (uniform: the whole block)
     sacc[half][j] = O;
     __syncthreads();
-    const float o = (sacc[0][j] + sacc[1][j]) * rsqrtf((float) HD);
-    // out gate over the head (threads 0..127 own j; the upper half mirrors and does not write)
-    float ss = half == 0 ? o * o : 0.0f;
-    ss = block_sum(ss, sred);
-    const float inv = rsqrtf(ss / (float) HD + eps);
+    float o = 0.0f;
     if (half == 0) {
+        o = (sacc[0][j] + sacc[1][j]) * rsqrtf((float) HD);
+        const float wsum = warp_sum(o * o);
+        if (lane == 0) sred[t >> 5] = wsum;
+    }
+    __syncthreads();
+    if (half == 0) {
+        const float ss = ((sred[0] + sred[1]) + sred[2]) + sred[3];
+        const float inv = rsqrtf(ss / (float) HD + eps);
         const float gv = o * inv * norm_w[j] * dsigmoid(g2[h * HD + j]);
         q8_1_store_warp(gv, out + h * (HD / 32) + (j >> 5), lane);
     }
@@ -6070,22 +6075,61 @@ __device__ void moe_stream_copy(const MoeDev& d, int i, const uint8_t* s, uint8_
     }
 }
 
-// one block per SM, 16-byte loads: the PCIe pull measured 11.5 GB/s (a little over cudaMemcpy's 10.7)
+__device__ __forceinline__ void stream_copy_uint4(const uint4* s, uint4* t, size_t start, size_t stride,
+                                                  size_t n16) {
+#if !defined(MAYA_USE_HIP)
+    size_t j = start;
+    const size_t stride4 = stride * 4;
+    for (; j + stride * 3 < n16; j += stride4) {
+        const uint4 v0 = __ldcs(s + j);
+        const uint4 v1 = __ldcs(s + j + stride);
+        const uint4 v2 = __ldcs(s + j + stride * 2);
+        const uint4 v3 = __ldcs(s + j + stride * 3);
+        __stcs(t + j, v0);
+        __stcs(t + j + stride, v1);
+        __stcs(t + j + stride * 2, v2);
+        __stcs(t + j + stride * 3, v3);
+    }
+    for (; j < n16; j += stride) __stcs(t + j, __ldcs(s + j));
+#else
+    for (size_t j = start; j < n16; j += stride) t[j] = s[j];
+#endif
+}
+
+// one block per SM (or MAYA_GLM_FETCH_SMS), 16-byte L2-streaming loads with active-miss compaction
 __global__ void __launch_bounds__(256) moe_fetch_kernel(MoeDev d, int k, size_t n16) {
+    __shared__ unsigned long long s_src[8], s_dst[8];
+    __shared__ int s_idx[8];
+    __shared__ int s_nf;
     __shared__ unsigned int s_sm;
-    if (threadIdx.x == 0) s_sm = moe_stream_mask(d);
+    if (threadIdx.x == 0) {
+        s_sm = moe_stream_mask(d);
+        int nf = 0;
+        const int lim = k < 8 ? k : 8;
+        for (int i = 0; i < lim; ++i) {
+            const unsigned long long src = d.fetch_src[i];
+            if (src != 0ull) {
+                s_src[nf] = src;
+                s_dst[nf] = d.plan_ptr[i];
+                s_idx[nf] = i;
+                ++nf;
+            }
+        }
+        s_nf = nf;
+    }
     __syncthreads();
-    for (int i = 0; i < k; ++i) {
-        const unsigned long long src = d.fetch_src[i];
-        if (src == 0ull) continue;
-        if ((s_sm >> i) & 1u) {
-            moe_stream_copy(d, i, (const uint8_t*) src, (uint8_t*) d.plan_ptr[i]);
+    const int nf = s_nf;
+    if (nf == 0) return;
+    const unsigned int sm = s_sm;
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    const size_t start = blockIdx.x * (size_t) blockDim.x + threadIdx.x;
+    for (int idx = 0; idx < nf; ++idx) {
+        const int i = s_idx[idx];
+        if ((sm >> i) & 1u) {
+            moe_stream_copy(d, i, (const uint8_t*) s_src[idx], (uint8_t*) s_dst[idx]);
             continue;
         }
-        const uint4* s = (const uint4*) src;
-        uint4* t = (uint4*) d.plan_ptr[i];
-        for (size_t j = blockIdx.x * (size_t) blockDim.x + threadIdx.x; j < n16; j += (size_t) gridDim.x * blockDim.x)
-            t[j] = s[j];
+        stream_copy_uint4((const uint4*) s_src[idx], (uint4*) s_dst[idx], start, stride, n16);
     }
 }
 
@@ -6112,27 +6156,8 @@ __global__ void __launch_bounds__(256) moe_fetch_win_kernel(const unsigned long 
     if (nf == 0) return;
     const size_t stride = (size_t) gridDim.x * blockDim.x;
     const size_t start = blockIdx.x * (size_t) blockDim.x + threadIdx.x;
-    for (int idx = 0; idx < nf; ++idx) {
-        const uint4* s = (const uint4*) s_src[idx];
-        uint4* t = (uint4*) s_dst[idx];
-#if !defined(MAYA_USE_HIP)
-        size_t j = start;
-        const size_t stride4 = stride * 4;
-        for (; j + stride * 3 < n16; j += stride4) {
-            const uint4 v0 = __ldcs(s + j);
-            const uint4 v1 = __ldcs(s + j + stride);
-            const uint4 v2 = __ldcs(s + j + stride * 2);
-            const uint4 v3 = __ldcs(s + j + stride * 3);
-            __stcs(t + j, v0);
-            __stcs(t + j + stride, v1);
-            __stcs(t + j + stride * 2, v2);
-            __stcs(t + j + stride * 3, v3);
-        }
-        for (; j < n16; j += stride) __stcs(t + j, __ldcs(s + j));
-#else
-        for (size_t j = start; j < n16; j += stride) t[j] = s[j];
-#endif
-    }
+    for (int idx = 0; idx < nf; ++idx)
+        stream_copy_uint4((const uint4*) s_src[idx], (uint4*) s_dst[idx], start, stride, n16);
 }
 
 // moe_wait + moe_fetch in one launch (MAYA_GLM_SKIP_EMPTY, the batched rows): block 0 waits for the host's answer to
@@ -8858,7 +8883,12 @@ void moe_fetch(const MoeDev& d, int k, size_t blob_bytes, cudaStream_t s) {
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
         if (sms <= 0) sms = 80;
     }
-    moe_fetch_kernel<<<sms, 256, 0, s>>>(d, k, (blob_bytes + 15) / 16);
+    static const int fetch_sms = [] {
+        const char* v = getenv("MAYA_GLM_FETCH_SMS");
+        return v != nullptr ? std::atoi(v) : 0;
+    }();
+    const int blocks = (fetch_sms > 0 && fetch_sms < sms) ? fetch_sms : sms;
+    moe_fetch_kernel<<<blocks, 256, 0, s>>>(d, k, (blob_bytes + 15) / 16);
     launch_check("moe_fetch");
 }
 

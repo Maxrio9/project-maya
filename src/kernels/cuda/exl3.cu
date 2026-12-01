@@ -1080,7 +1080,7 @@ __device__ __forceinline__ void split_store(const float* out, int nc, Row row) {
 // second block to finish turns them into the clamped swiglu, in h
 template <int K2, int cb>
 __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) moe_gate_up_kernel(const KMoe a) {
-    __shared__ __align__(16) BlockSmem<K2> sm;
+    __shared__ __align__(16) BlockSmem<K2, 1> sm;
     __shared__ int last;
 #if defined(EXL3_SEP_DEV)
     const int ei = blockIdx.y, g = blockIdx.x, r = (int) blockIdx.z / a.gS, sp = (int) blockIdx.z % a.gS;
@@ -1095,15 +1095,15 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) moe_gate_up_kernel(const KMoe a) {
     Xin x;
     x.f = a.x;
 #if defined(EXL3_SEP_DEV)
-    block_gemv<K2, cb>((const uint32_t*) (blob + a.tr[r]), a.n_ff / 16, g * 8, sp * a.gkr,
-                      min(a.n_embd, (sp + 1) * a.gkr), x, (const uint16_t*) (blob + a.suh[r]), 1, sm);
+    block_gemv<K2, cb, Xin, 0, 1>((const uint32_t*) (blob + a.tr[r]), a.n_ff / 16, g * 8, sp * a.gkr,
+                                  min(a.n_embd, (sp + 1) * a.gkr), x, (const uint16_t*) (blob + a.suh[r]), 1, sm);
     if (a.gS > 1) {   // (moe_gu_red_kernel)
         split_store(sm.out, 1, [&](int) { return a.xp + (((size_t) ei * 2 + r) * a.gS + sp) * a.n_ff + g * kCols; });
         return;
     }
 #else
-    EXL3_DECODE_INLINE block_gemv<K2, cb>((const uint32_t*) (blob + a.tr[r]), a.n_ff / 16, g * 8, 0, a.n_embd, x,
-                                         (const uint16_t*) (blob + a.suh[r]), 1, sm);
+    EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, 1>((const uint32_t*) (blob + a.tr[r]), a.n_ff / 16, g * 8, 0,
+                                                     a.n_embd, x, (const uint16_t*) (blob + a.suh[r]), 1, sm);
 #endif
     const size_t row = (size_t) ei * a.n_ff + g * kCols;
     if (warp == 0) block_out(sm.out, (const uint16_t*) (blob + a.svh[r]) + g * kCols, (r == 0 ? a.h : a.u) + row);
@@ -1117,7 +1117,7 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) moe_gate_up_kernel(const KMoe a) {
 // the experts up in plan order (as the engine's moe_down), then the CPU lane's part and the shared expert
 template <int K2, int cb>
 __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) moe_down_kernel(const KMoe a) {
-    __shared__ __align__(16) BlockSmem<K2> sm;
+    __shared__ __align__(16) BlockSmem<K2, 1> sm;
     __shared__ int last;
     const int ei = blockIdx.y, g = blockIdx.x;
     const unsigned long long ptr = a.plan_ptr[ei];
@@ -1133,15 +1133,15 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) moe_down_kernel(const KMoe a) {
         Xin x;
         x.f = a.h + (size_t) ei * a.n_ff;
 #if defined(EXL3_SEP_DEV)
-        block_gemv<K2, cb>((const uint32_t*) (blob + a.tr[2]), a.n_embd / 16, g * 8, sp * a.dkr,
-                          min(a.n_ff, (sp + 1) * a.dkr), x, (const uint16_t*) (blob + a.suh[2]), 1, sm);
+        block_gemv<K2, cb, Xin, 0, 1>((const uint32_t*) (blob + a.tr[2]), a.n_embd / 16, g * 8, sp * a.dkr,
+                                      min(a.n_ff, (sp + 1) * a.dkr), x, (const uint16_t*) (blob + a.suh[2]), 1, sm);
         if (a.dS > 1) {
             split_store(sm.out, 1, [&](int) { return a.xp + ((size_t) ei * a.dS + sp) * a.n_embd + g * kCols; });
             return;
         }
 #else
-        EXL3_DECODE_INLINE block_gemv<K2, cb>((const uint32_t*) (blob + a.tr[2]), a.n_embd / 16, g * 8, 0, a.n_ff, x,
-                                             (const uint16_t*) (blob + a.suh[2]), 1, sm);
+        EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, 1>((const uint32_t*) (blob + a.tr[2]), a.n_embd / 16, g * 8, 0,
+                                                         a.n_ff, x, (const uint16_t*) (blob + a.suh[2]), 1, sm);
 #endif
         if (warp == 0) block_out(sm.out, (const uint16_t*) (blob + a.svh[2]) + g * kCols, part);
     } else if (threadIdx.x < kCols) {
@@ -1158,10 +1158,11 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) moe_down_kernel(const KMoe a) {
     __threadfence();
     if (threadIdx.x < kCols) {
         const int r = g * kCols + threadIdx.x;
-        float p[8];
-        for (int i = 0; i < a.k; ++i) p[i] = *(volatile const float*) &a.part[(size_t) i * a.n_embd + r];
-        a.out[r] = combine(a.plan_w, p, a.k, a.cpu_flag != nullptr && *a.cpu_flag ? a.cpu_part + r : nullptr,
-                           a.sh_out != nullptr ? a.sh_out[r] : 0.0f);
+        float m = 0.0f;
+        for (int i = 0; i < a.k; ++i)
+            m = __fmaf_rn(a.plan_w[i], *(volatile const float*) &a.part[(size_t) i * a.n_embd + r], m);
+        if (a.cpu_flag != nullptr && *a.cpu_flag) m = __fadd_rn(m, a.cpu_part[r]);
+        a.out[r] = __fadd_rn(m, a.sh_out != nullptr ? a.sh_out[r] : 0.0f);
     }
     if (threadIdx.x == 0) a.cnt[g] = 0u;
 }
