@@ -380,6 +380,17 @@ __device__ __forceinline__ void chunk_load(const Xin& x, const uint16_t* __restr
 #pragma unroll
     for (int i = 0; i < 4; ++i) s[i] = h2f(suh[base + i]);
 }
+#if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+__device__ __forceinline__ void prefetch_l1(const void* p) {
+    asm volatile("prefetch.global.L1 [%0];" :: "l"(p));
+}
+__device__ __forceinline__ void chunk_prefetch(const Xin& x, const uint16_t* __restrict__ suh, int k0, int lane) {
+    const int base = k0 + lane * 4;
+    if (x.f != nullptr) prefetch_l1(x.f + base);
+    else if (x.q != nullptr) prefetch_l1(x.q + base / 32);
+    prefetch_l1(suh + base);
+}
+#endif
 struct XinHalf { const uint16_t* h = nullptr; };   // (FP16 rows: the portable prompt kernels' input)
 __device__ __forceinline__ void chunk_load(const XinHalf& x, const uint16_t* suh, int k0, int lane,
                                          float (&v)[4], float (&s)[4]) {
@@ -390,6 +401,13 @@ __device__ __forceinline__ void chunk_load(const XinHalf& x, const uint16_t* suh
         s[i] = h2f(suh[c]);
     }
 }
+#if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+__device__ __forceinline__ void chunk_prefetch(const XinHalf& x, const uint16_t* suh, int k0, int lane) {
+    const int base = k0 + lane * 4;
+    prefetch_l1(x.h + base);
+    prefetch_l1(suh + base);
+}
+#endif
 // ... and H(x * suh) of the chunk, FP16, into dst[0..127]
 __device__ __forceinline__ void chunk_store(float (&v)[4], const float (&s)[4], int lane, __half* dst) {
 #pragma unroll
@@ -657,9 +675,15 @@ __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int
         }
         __syncthreads();
         if (q + 1 < nq) {
+            const int nxt = k0 + (q + 1) * kCols;
             if constexpr (!kDeferX) {
-                if (rot) chunk_load(x, suh, k0 + (q + 1) * kCols, lane, xv, xs4);
+                if (rot) chunk_load(x, suh, nxt, lane, xv, xs4);
             }
+#if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+            else if (rot) {
+                chunk_prefetch(x, suh, nxt, lane);
+            }
+#endif
             load_tiles<K2>(tile + (size_t) (q + 1) * 8 * sstride, sstride, lane, wn);
         }
 #pragma unroll
