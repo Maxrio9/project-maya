@@ -437,10 +437,11 @@ __global__ void __launch_bounds__(256) attn_split_kernel(const float* __restrict
     const int ps = dyn != nullptr ? dyn->per_split : per_split;
     __shared__ float qs[kAttnQ * (kHeadDim + 1)];
     __shared__ float ks[kAttnKeys * (kHeadDim + 1)];
-    __shared__ float vs[kAttnKeys * kHeadDim];
+    __shared__ __align__(16) float vs[kAttnKeys * kHeadDim];
     __shared__ float sc[kAttnQ * kAttnKeys];
     __shared__ float mrun[kAttnQ], lrun[kAttnQ], corr[kAttnQ];
     __shared__ long long kp[kAttnKeys];   // the key's position, -1 a block key, -2 none
+    __shared__ int kslot[kAttnKeys];      // ring or block slot for kp[t], avoiding 64-bit % per element
     const int t = threadIdx.x, kvh = blockIdx.x, G = n_head / n_kv, nq = G * rows, kvd = n_kv * kHeadDim;
     const int64_t lo0 = np - window + 1 > 0 ? np - window + 1 : 0;
     const int nc = np > lo0 ? (int) (np - lo0) : 0, nk = nc + rows;
@@ -465,30 +466,61 @@ __global__ void __launch_bounds__(256) attn_split_kernel(const float* __restrict
         if (t < kAttnKeys) {
             const int k = c + t;
             long long pos = -2;
+            int slot = -2;
             if (k < k1 && k >= nc) {
                 pos = -1;
+                slot = c + t - nc;
             } else if (k < k1) {
                 const int64_t p = lo0 + k;
-                if (kv_pos[p % ring] == (long long) p) pos = (long long) p;
+                const int sl = (int) (p % ring);
+                if (kv_pos[sl] == (long long) p) {
+                    pos = (long long) p;
+                    slot = sl;
+                }
             }
             kp[t] = pos;
+            kslot[t] = slot;
         }
         __syncthreads();
-        for (int e = t; e < kAttnKeys * kHeadDim; e += blockDim.x) {
-            const int jj = e / kHeadDim, dd = e % kHeadDim;
+        static_assert(kAttnKeys * kHeadDim == 256 * 8, "attn_split vectorized load assumes 256*8 elements");
+        {
+            const int jj = t >> 4, dd = (t & 15) << 3;
             const long long pos = kp[jj];
-            float kv = 0.0f, vv = 0.0f;
+            const int sl = kslot[jj];
+            float kv[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            float vv[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
             if (pos >= 0) {
-                const size_t off = (size_t) (pos % ring) * kvd + (size_t) kvh * kHeadDim + dd;
-                kv = __half2float(Kr[off]);
-                vv = __half2float(Vr[off]);
+                const size_t off = (size_t) sl * kvd + (size_t) kvh * kHeadDim + dd;
+                const uint4 kr4 = *reinterpret_cast<const uint4*>(Kr + off);
+                const uint4 vr4 = *reinterpret_cast<const uint4*>(Vr + off);
+                const __half2* kh = reinterpret_cast<const __half2*>(&kr4);
+                const __half2* vh = reinterpret_cast<const __half2*>(&vr4);
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    const float2 kf = __half22float2(kh[u]);
+                    const float2 vf = __half22float2(vh[u]);
+                    kv[2 * u] = kf.x;
+                    kv[2 * u + 1] = kf.y;
+                    vv[2 * u] = vf.x;
+                    vv[2 * u + 1] = vf.y;
+                }
             } else if (pos == -1) {
-                const size_t off = (size_t) (c + jj - nc) * kvd + (size_t) kvh * kHeadDim + dd;
-                kv = Kb[off];
-                vv = Vb[off];
+                const size_t off = (size_t) sl * kvd + (size_t) kvh * kHeadDim + dd;
+                const float4 kf0 = *reinterpret_cast<const float4*>(Kb + off);
+                const float4 kf1 = *reinterpret_cast<const float4*>(Kb + off + 4);
+                const float4 vf0 = *reinterpret_cast<const float4*>(Vb + off);
+                const float4 vf1 = *reinterpret_cast<const float4*>(Vb + off + 4);
+                kv[0] = kf0.x; kv[1] = kf0.y; kv[2] = kf0.z; kv[3] = kf0.w;
+                kv[4] = kf1.x; kv[5] = kf1.y; kv[6] = kf1.z; kv[7] = kf1.w;
+                vv[0] = vf0.x; vv[1] = vf0.y; vv[2] = vf0.z; vv[3] = vf0.w;
+                vv[4] = vf1.x; vv[5] = vf1.y; vv[6] = vf1.z; vv[7] = vf1.w;
             }
-            ks[jj * (kHeadDim + 1) + dd] = kv;
-            vs[jj * kHeadDim + dd] = vv;
+            float* kdst = ks + jj * (kHeadDim + 1) + dd;
+            float* vdst = vs + jj * kHeadDim + dd;
+#pragma unroll
+            for (int u = 0; u < 8; ++u) kdst[u] = kv[u];
+            *reinterpret_cast<float4*>(vdst) = make_float4(vv[0], vv[1], vv[2], vv[3]);
+            *reinterpret_cast<float4*>(vdst + 4) = make_float4(vv[4], vv[5], vv[6], vv[7]);
         }
         __syncthreads();
         const long long pos = kp[j];

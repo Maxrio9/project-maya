@@ -1795,8 +1795,8 @@ __global__ void __launch_bounds__(MMA_W * 32) mvc_mma_q4_K(const MAYA_GRID_CONST
         int2 qa[4], qb[4];
 #pragma unroll
         for (int p = 0; p < 4; ++p) {
-            qa[p] = *(const int2*) (wa[kb].qs + 32 * p + 8 * tig);
-            qb[p] = *(const int2*) (wb[kb].qs + 32 * p + 8 * tig);
+            qa[p] = __ldcs((const int2*) (wa[kb].qs + 32 * p + 8 * tig));
+            qb[p] = __ldcs((const int2*) (wb[kb].qs + 32 * p + 8 * tig));
         }
         const float2 dma = __half22float2(wa[kb].dm), dmb = __half22float2(wb[kb].dm);
         // the 6-bit scales and mins of the 8 sub-blocks, a byte each (ggml's get_scale_min_k4, four at once)
