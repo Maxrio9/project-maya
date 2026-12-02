@@ -3439,8 +3439,9 @@ template <int K2, int cb> struct RunMv {
                     if (max_nc > 8) mv_kernel_k12_v2<2, 16, 2, true, 5><<<blocks, kThreads, 0, s>>>(b);
                     else            mv_kernel_k12_v2<2,  8, 2, true, 5><<<blocks, kThreads, 0, s>>>(b);
                 } else {
-                    if (max_nc > 8) mv_kernel_k12_v2<2, 16, 4, false, 3><<<blocks, kThreads, 0, s>>>(b);
-                    else            mv_kernel_k12_v2<2,  8, 4, false, 3><<<blocks, kThreads, 0, s>>>(b);
+                    if (max_nc > 16)     mv_kernel_k12_v2<2, 32, 2, true, 3><<<blocks, kThreads, 0, s>>>(b);
+                    else if (max_nc > 8) mv_kernel_k12_v2<2, 16, 4, false, 3><<<blocks, kThreads, 0, s>>>(b);
+                    else                 mv_kernel_k12_v2<2,  8, 4, false, 3><<<blocks, kThreads, 0, s>>>(b);
                 }
                 return;
             }
@@ -3852,10 +3853,12 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
         }();
         int jrun = run;
         if (mv12_opt_u && !use_legacy() && mma_supported() && m.k2 == 12 && m.cb == 2 && jobs[j].ncol > run) {
-            const int want = std::min(jobs[j].ncol, 16);
             int S_chk = 1, kr_chk = 0;
             mv_split(m, sms, mv_occ(m.k2), S_chk, kr_chk, cg[j]);
-            if (S_chk == 1 || (size_t) S_chk * m.n * want <= kPartFloats) jrun = want;
+            const int want32 = std::min(jobs[j].ncol, 32);
+            const int want16 = std::min(jobs[j].ncol, 16);
+            if (want32 > 16 && S_chk <= 16 && (S_chk == 1 || (m.n >= 4096 && (size_t) S_chk * m.n * want32 <= kPartFloats))) jrun = want32;
+            else if (S_chk == 1 || (size_t) S_chk * m.n * want16 <= kPartFloats) jrun = want16;
         }
         for (int c0 = 0; c0 < jobs[j].ncol; c0 += jrun) units[nu++] = {j, c0, std::min(jrun, jobs[j].ncol - c0)};
 #else

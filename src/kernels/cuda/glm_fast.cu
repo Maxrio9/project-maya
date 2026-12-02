@@ -5283,9 +5283,10 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
     __shared__ int s_scr_eid[16];
     __shared__ int16_t s_eid_to_u[512];
     __shared__ unsigned int s_u, s_seq_base;
-    __shared__ unsigned long long s_plan_w[kRouteWarps][8], s_fsrc_w[kRouteWarps][8], s_pp_w[kRouteWarps][8],
-        s_cs_w[kRouteWarps][8];
-    __shared__ unsigned int s_mask_w[kRouteWarps], s_fetch_w[kRouteWarps], s_promo_w[kRouteWarps], s_cpu_w[kRouteWarps];
+    __shared__ unsigned long long s_plan_w[kMaxWinTokens][8], s_fsrc_w[kMaxWinTokens][8], s_pp_w[kMaxWinTokens][8],
+        s_cs_w[kMaxWinTokens][8];
+    __shared__ unsigned int s_mask_w[kMaxWinTokens], s_fetch_w[kMaxWinTokens], s_promo_w[kMaxWinTokens],
+        s_cpu_w[kMaxWinTokens];
     __shared__ int s_bad;
     __shared__ MoeRequest* s_pub_rq[kMaxWinTokens];
     __shared__ unsigned int s_pub_seq[kMaxWinTokens];
@@ -5317,7 +5318,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
 
     const size_t lk = (size_t) a.layer * E;
     const int win_n = a.t0 + a.T;
-    const bool use_parw_p1 = a.par_w && E <= 512 && a.T >= 6 && a.T <= kRouteWarps && a.k <= 8 && s_bad == 0 &&
+    const bool use_parw_p1 = a.par_w && E <= 512 && a.T >= 6 && a.T <= kMaxWinTokens && a.k <= 8 && s_bad == 0 &&
                              !(a.md.dcnt != nullptr && ((s_seq_base & 4095u) + (unsigned int) a.T) >= 4096u);
 
     // Pass 1: top-k selection, weight normalization, VRAM/RAM table lookup & dcnt updates for all T tokens
@@ -5382,8 +5383,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
         __syncthreads();
     }
     } else {
-        if (warp < a.T) {
-            const int ti = warp;
+        for (int ti = warp; ti < a.T; ti += kRouteWarps) {
             const int t = a.t0 + ti;
             const float* const lg = a.logits + (size_t) t * E;
             float v[16];
@@ -5584,7 +5584,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
     __syncthreads();
 
     // Pass 2: emit per-token plans, fetch lists (deduplicated), and host ring requests
-    const bool use_parw_p2 = a.par_w && a.T <= kRouteWarps && a.k <= 8 && s_bad == 0;
+    const bool use_parw_p2 = a.par_w && a.T <= kMaxWinTokens && a.k <= 8 && s_bad == 0;
     if (use_parw_p2) {
         if (tid == 0) {
             for (int ti = 0; ti < a.T; ++ti) {
@@ -5664,8 +5664,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
             }
         }
         __syncthreads();
-        if (warp < a.T) {
-            const int ti = warp;
+        for (int ti = warp; ti < a.T; ti += kRouteWarps) {
             const int t = a.t0 + ti;
             MoeRequest* const rq = s_pub_rq[ti];
             if (lane < 8) {
@@ -5688,7 +5687,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
                     for (int e = lane; e < a.n_embd; e += 32) rq->x[e] = xt[e];
                 }
             }
-            MoeRequest* const q = (MoeRequest*) s_rq_w[ti];
+            MoeRequest* const q = (MoeRequest*) s_rq_w[warp];
             if (lane == 0) {
                 q->layer = a.layer;
                 q->error = 0;
@@ -5717,7 +5716,8 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
             for (int idx = lane; idx < kAhead * 8; idx += 32) q->ahead[idx / 8][idx % 8] = (short) -1;
             if (lane < 16) q->near_ids[lane] = (short) -1;
             __syncwarp();
-            for (int w8 = 1 + lane; w8 < kHeadWords; w8 += 32) ((unsigned long long*) rq)[w8] = s_rq_w[ti][w8];
+            for (int w8 = 1 + lane; w8 < kHeadWords; w8 += 32) ((unsigned long long*) rq)[w8] = s_rq_w[warp][w8];
+            __syncwarp();
         }
         __syncthreads();
     } else {
