@@ -317,7 +317,7 @@ EXL3_AVX512_VBMI2 static void rows_k8_n1_ks(const uint32_t* row, size_t row_word
 
 template <int N, bool FirstKs>
 EXL3_AVX512_VBMI2 static void rows_k8_n_ks(const uint32_t* row, size_t row_words, int span, int ld, const float* xkp,
-                                           int t0, int t1, float* const* acc) {
+                                           int t0, int t1, float* const* acc, int out_t0 = 0) {
     __m512i mult = _mm512_set1_epi32((int) kMul1);
     __m512i ones = _mm512_set1_epi8(1);
     __m512i sh_hl = _mm512_load_si512(kShufHiLo);
@@ -359,8 +359,8 @@ EXL3_AVX512_VBMI2 static void rows_k8_n_ks(const uint32_t* row, size_t row_words
                 }
             } else {
                 for (int i = 0; i < N; ++i) {
-                    aA[i] = _mm512_loadu_ps(acc[i] + t * 16);
-                    aB[i] = _mm512_loadu_ps(acc[i] + (t + 1) * 16);
+                    aA[i] = _mm512_loadu_ps(acc[i] + (t - out_t0) * 16);
+                    aB[i] = _mm512_loadu_ps(acc[i] + (t + 1 - out_t0) * 16);
                 }
             }
             const __m512i pA0 = _mm512_loadu_si512(wA), pA1 = _mm512_loadu_si512(wA + 16);
@@ -411,8 +411,8 @@ EXL3_AVX512_VBMI2 static void rows_k8_n_ks(const uint32_t* row, size_t row_words
             EXL3_K8_STEP2(_mm512_shuffle_epi8(uA3, sh_hl), _mm512_shuffle_epi8(uB3, sh_hl), 14);
             EXL3_K8_STEP2(_mm512_shuffle_epi8(A3, sh_hl), _mm512_shuffle_epi8(B3, sh_hl), 15);
             for (int i = 0; i < N; ++i) {
-                _mm512_storeu_ps(acc[i] + t * 16, aA[i]);
-                _mm512_storeu_ps(acc[i] + (t + 1) * 16, aB[i]);
+                _mm512_storeu_ps(acc[i] + (t - out_t0) * 16, aA[i]);
+                _mm512_storeu_ps(acc[i] + (t + 1 - out_t0) * 16, aB[i]);
             }
         }
     }
@@ -439,7 +439,7 @@ EXL3_AVX512_VBMI2 static void rows_k8_n_ks(const uint32_t* row, size_t row_words
             for (int i = 0; i < N; ++i) a[i] = _mm512_setzero_ps();
         } else {
 #pragma GCC unroll 8
-            for (int i = 0; i < N; ++i) a[i] = _mm512_loadu_ps(acc[i] + t * 16);
+            for (int i = 0; i < N; ++i) a[i] = _mm512_loadu_ps(acc[i] + (t - out_t0) * 16);
         }
         EXL3_K8_STEP1(_mm512_shuffle_epi8(_mm512_mask_blend_epi16(k55, u0, u3r), sh_24), 0);
         EXL3_K8_STEP1(_mm512_shuffle_epi8(_mm512_mask_blend_epi16(k55, w0, w3r), sh_24), 1);
@@ -458,7 +458,7 @@ EXL3_AVX512_VBMI2 static void rows_k8_n_ks(const uint32_t* row, size_t row_words
         EXL3_K8_STEP1(_mm512_shuffle_epi8(u3, sh_hl), 14);
         EXL3_K8_STEP1(_mm512_shuffle_epi8(w3, sh_hl), 15);
 #pragma GCC unroll 8
-        for (int i = 0; i < N; ++i) _mm512_storeu_ps(acc[i] + t * 16, a[i]);
+        for (int i = 0; i < N; ++i) _mm512_storeu_ps(acc[i] + (t - out_t0) * 16, a[i]);
     }
 #undef EXL3_K8_STEP1
 #undef EXL3_K8_STEP2
@@ -466,32 +466,41 @@ EXL3_AVX512_VBMI2 static void rows_k8_n_ks(const uint32_t* row, size_t row_words
 
 template <int N>
 EXL3_AVX512_VBMI2 void rows_avx512_k8(const Exl3Part& m, const float* const* xh, int ks0, int ks1, int t0, int t1,
-                                      float* const* acc) {
+                                      float* const* acc, int out_t0 = 0) {
     const int ld = m.n / 16;
     const size_t row_words = (size_t) ld * 32;
-    const int span = t1 - t0;
     if (ks0 >= ks1) {
         for (int i = 0; i < N; ++i)
-            for (int c = 16 * t0; c < 16 * t1; c += 16) _mm512_storeu_ps(acc[i] + c, _mm512_setzero_ps());
+            for (int t = t0; t < t1; ++t) _mm512_storeu_ps(acc[i] + (t - out_t0) * 16, _mm512_setzero_ps());
         return;
     }
-    const uint32_t* row = m.trellis + (size_t) ks0 * row_words;
     if constexpr (N == 1) {
-        rows_k8_n1_ks<true>(row, row_words, span, ld, xh[0] + ks0 * 16, t0, t1, acc[0]);
+        const int span = t1 - t0;
+        const uint32_t* row = m.trellis + (size_t) ks0 * row_words;
+        rows_k8_n1_ks<true>(row, row_words, span, ld, xh[0] + ks0 * 16, t0, t1, acc[0] - out_t0 * 16);
         row += row_words;
         for (int ks = ks0 + 1; ks < ks1; ++ks, row += row_words)
-            rows_k8_n1_ks<false>(row, row_words, span, ld, xh[0] + ks * 16, t0, t1, acc[0]);
+            rows_k8_n1_ks<false>(row, row_words, span, ld, xh[0] + ks * 16, t0, t1, acc[0] - out_t0 * 16);
         return;
     } else {
-        alignas(64) float xk[16][N];
-        for (int r = 0; r < 16; ++r)
-            for (int i = 0; i < N; ++i) xk[r][i] = xh[i][ks0 * 16 + r];
-        rows_k8_n_ks<N, true>(row, row_words, span, ld, &xk[0][0], t0, t1, acc);
-        row += row_words;
-        for (int ks = ks0 + 1; ks < ks1; ++ks, row += row_words) {
+        // For N >= 4 on wide column spans (> 32 tiles), tile columns into 32-tile (<= 16 KB for N=8) L1d strips
+        // so ks-outer linear streaming preserves L1d residency across ks slices; N=2/3 keep full span unsplit.
+        constexpr int kTileBlk = N >= 4 ? 32 : 0;
+        const int step = (kTileBlk > 0 && t1 - t0 > kTileBlk) ? kTileBlk : (t1 - t0);
+        for (int tb = t0; tb < t1; tb += step) {
+            const int te = std::min(t1, tb + step);
+            const int span = te - tb;
+            const uint32_t* row = m.trellis + (size_t) ks0 * row_words;
+            alignas(64) float xk[16][N];
             for (int r = 0; r < 16; ++r)
-                for (int i = 0; i < N; ++i) xk[r][i] = xh[i][ks * 16 + r];
-            rows_k8_n_ks<N, false>(row, row_words, span, ld, &xk[0][0], t0, t1, acc);
+                for (int i = 0; i < N; ++i) xk[r][i] = xh[i][ks0 * 16 + r];
+            rows_k8_n_ks<N, true>(row, row_words, span, ld, &xk[0][0], tb, te, acc, out_t0);
+            row += row_words;
+            for (int ks = ks0 + 1; ks < ks1; ++ks, row += row_words) {
+                for (int r = 0; r < 16; ++r)
+                    for (int i = 0; i < N; ++i) xk[r][i] = xh[i][ks * 16 + r];
+                rows_k8_n_ks<N, false>(row, row_words, span, ld, &xk[0][0], tb, te, acc, out_t0);
+            }
         }
     }
 }

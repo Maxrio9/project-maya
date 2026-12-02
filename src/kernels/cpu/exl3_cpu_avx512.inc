@@ -35,7 +35,7 @@ EXL3_T void band_avx512(const Exl3Part& m, const float* xh, int tc0, int ks0, in
     const uint32_t* row = m.trellis + (size_t) ks0 * row_words + (size_t) tc0 * W;
     for (int ks = ks0; ks < ks1; ++ks, row += row_words) {
         // the band's 8 tiles of this slice are contiguous; the next slices' are one row of tiles on
-        const char* pf = (const char*) (row + 4 * row_words);
+        const char* pf = (const char*) (row + 8 * row_words);
         for (int l = 0; l < 8 * W * 4; l += 64) _mm_prefetch(pf + l, _MM_HINT_T0);
         const float* xk = xh + ks * 16;
         for (int t = 0; t < 8; ++t) {
@@ -86,7 +86,7 @@ EXL3_T void band_avx512_n(const Exl3Part& m, const float* const* xh, int tc0, in
         for (int i = 0; i < N; ++i) acc[t][i] = _mm512_setzero_ps();
     const uint32_t* row = m.trellis + (size_t) ks0 * row_words + (size_t) tc0 * W;
     for (int ks = ks0; ks < ks1; ++ks, row += row_words) {
-        const char* pf = (const char*) (row + 4 * row_words);
+        const char* pf = (const char*) (row + 8 * row_words);
         for (int l = 0; l < 8 * W * 4; l += 64) _mm_prefetch(pf + l, _MM_HINT_T0);
         const float* xk[N];
         for (int i = 0; i < N; ++i) xk[i] = xh[i] + ks * 16;
@@ -195,7 +195,7 @@ EXL3_T void decode_chunk(const Exl3Part& m, int tc0, int ks0, int ks1, float* wc
     const __m512i low16 = _mm512_set1_epi32(0xffff);
     const uint32_t* row = m.trellis + (size_t) ks0 * row_words + (size_t) tc0 * W;
     for (int ks = ks0; ks < ks1; ++ks, row += row_words) {
-        const char* pf = (const char*) (row + 4 * row_words);
+        const char* pf = (const char*) (row + 8 * row_words);
         for (int l = 0; l < 8 * W * 4; l += 64) _mm_prefetch(pf + l, _MM_HINT_T0);
         float* wr = wc + (size_t) (ks - ks0) * 16 * 128;
         for (int t = 0; t < 8; ++t) {
