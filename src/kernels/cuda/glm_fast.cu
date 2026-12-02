@@ -9062,10 +9062,10 @@ void moe_route_win(const MoeRouteWin& in, cudaStream_t s) {
     a.rank_sel = rank_on && in.n_expert % 32 == 0 && in.n_expert <= ROUTE_THREADS && in.k <= 8 ? 1 : 0;
     a.sh_blocks = sh_blocks;
     a.global_route = (global_route_on && a.cpu_plan != 0ull && a.skip_from > 0 && in.T > 1) ? 1 : 0;
-    a.pcie_cap = pcie_cap_env;
-    a.pcie_promo_only = pcie_promo_only_env;
-    a.pcie_scratch_min_freq = pcie_scratch_min_freq_env;
-    a.pcie_pct = pcie_pct_env;
+    a.pcie_cap = in.pcie_cap >= 0 ? in.pcie_cap : pcie_cap_env;
+    a.pcie_promo_only = in.pcie_promo_only >= 0 ? in.pcie_promo_only : pcie_promo_only_env;
+    a.pcie_scratch_min_freq = in.pcie_scratch_min_freq >= 0 ? in.pcie_scratch_min_freq : pcie_scratch_min_freq_env;
+    a.pcie_pct = in.pcie_pct >= 0 ? in.pcie_pct : pcie_pct_env;
     static const int parx_env = [] {
         const char* v = getenv("MAYA_GLM_WIN_ROUTE_PARX");
         return v != nullptr && std::atoi(v) != 0 ? 1 : 0;

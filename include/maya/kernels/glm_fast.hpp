@@ -542,6 +542,10 @@ struct MoeRouteWin {
     bool reset_scr = false;
     int t0 = 0, T = 0;
     unsigned int* parx_done = nullptr;          // device uint scratch (zero-init) for overlapped rq->x copy
+    int pcie_cap = -1;                          // <0: use MAYA_GLM_WIN_PCIE_* env defaults
+    int pcie_pct = -1;
+    int pcie_promo_only = -1;
+    int pcie_scratch_min_freq = -1;
 };
 void moe_route_win(const MoeRouteWin& a, cudaStream_t s);
 

@@ -756,8 +756,20 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err, bool early_sh)
         return v != nullptr && std::atoi(v) != 0;
     }();
     static const int pcie_cap_env = [] {
-        const char* v = getenv("MAYA_GLM_WIN_PCIE_CAP");
-        return v != nullptr ? std::atoi(v) : 2;
+        const char* v = getenv("MAYA_GLM_ROWS_PCIE_CAP");
+        return v != nullptr ? std::atoi(v) : 8;
+    }();
+    static const int pcie_pct_env = [] {
+        const char* v = getenv("MAYA_GLM_ROWS_PCIE_PCT");
+        return v != nullptr ? std::atoi(v) : 25;
+    }();
+    static const int pcie_promo_only_env = [] {
+        const char* v = getenv("MAYA_GLM_ROWS_PCIE_PROMO_ONLY");
+        return v != nullptr ? std::atoi(v) : 0;
+    }();
+    static const int pcie_scratch_min_freq_env = [] {
+        const char* v = getenv("MAYA_GLM_ROWS_PCIE_SCRATCH_MIN_FREQ");
+        return v != nullptr ? std::atoi(v) : 1;
     }();
     bool overlap_fetch = false;
     bool global_route_now = false;
@@ -849,6 +861,10 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err, bool early_sh)
         rw.t0 = 0;
         rw.T = n;
         rw.parx_done = W.scr + 12;
+        rw.pcie_cap = pcie_cap_env;
+        rw.pcie_pct = pcie_pct_env;
+        rw.pcie_promo_only = pcie_promo_only_env;
+        rw.pcie_scratch_min_freq = pcie_scratch_min_freq_env;
         gf::moe_route_win(rw, s);
         F->expected += n;
         if (!empty && !win_all_cpu_now) {
@@ -980,7 +996,7 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err, bool early_sh)
             xa.grp_start = W.grp_start2;
             xa.grp_ent = W.grp_ent2;
             xa.n_groups = W.n_groups2;
-            xa.max_groups = (global_route_now && pcie_cap_env > 0) ? pcie_cap_env : 0;
+            xa.max_groups = (global_route_now && pcie_cap_env > 0) ? std::min(pcie_cap_env, 16) : 0;
             xa.do_experts = true;
             xa.do_combine = true;
             if (!x3::win_experts(xa, s)) {
