@@ -256,11 +256,13 @@ bool Glm5Model::win_alloc(int tmax, std::string& err) {
     W.ev = std::move(pev);
     W.ev_name = std::move(pnm);
     const Glm5Geometry& g = g_;
-    const size_t T = (size_t) tmax, E = (size_t) g.n_embd, DI = (size_t) g.d_inner(), q8 = 36;
+    // T = batched MoE route/group row capacity (tmax, e.g. 48); TW = single-sequence verify-window cap (kWinMax=16).
+    const size_t T = (size_t) tmax, TW = std::min<size_t>(T, (size_t) kWinMax);
+    const size_t E = (size_t) g.n_embd, DI = (size_t) g.d_inner(), q8 = 36;
     const size_t FF = (size_t) g.n_ff_exp * g.n_shared, hcE = (size_t) g.hc * E;
     // the rows a pipelined window's token crosses with (its embedding, its hop, its head row and pick) take a slot of
-    // two banks (kPipeSlots), the batched window's tokens one each (T); the head's logits only where the head is
-    const size_t TS = std::max(T, (size_t) kPipeSlots), TL = l1_ == g.n_layers ? TS : 1;
+    // two banks (kPipeSlots), the batched window's tokens one each (TW); the head's logits only where the head is
+    const size_t TS = std::max(TW, (size_t) kPipeSlots), TL = l1_ == g.n_layers ? TS : 1;
     W.xq_s = E / 32 * q8;
     W.gq_s = DI / 32 * q8;
     W.qrq_s = (size_t) g.q_lora / 32 * q8;
@@ -271,24 +273,24 @@ bool Glm5Model::win_alloc(int tmax, std::string& err) {
     int n_kda = 0;
     for (int il = l0_; il < l1_; ++il)
         if (F->L[(size_t) il].recr) W.kin_of[(size_t) il] = n_kda++;
-    W.kin_layer = T * (3 * DI + 2 * (size_t) g.kda_head_dim + (size_t) g.n_head);
+    W.kin_layer = TW * (3 * DI + 2 * (size_t) g.kda_head_dim + (size_t) g.n_head);
     const size_t f4 = sizeof(float);
     const auto al = [](size_t b) { return (b + 255u) & ~(size_t) 255u; };
-    const size_t need = 2 * al(T * hcE * f4) + al(T * E * f4) * 3 + al(T * 8 * f4) * 2 + al(T * 16 * f4) +
-                        al(T * W.xq_s) + al(T * W.gq_s) + 2 * al(T * (size_t) g.q_lora * f4) + al(T * W.qrq_s) +
-                        al(T * (size_t) g.kv_lora * f4) + 2 * al(T * (size_t) g.idx_key * f4) +
-                        al(T * (size_t) g.idx_heads * f4) + al(T * (size_t) g.n_head * g.qk_nope * f4) +
-                        al(T * (size_t) g.idx_heads * g.idx_key * f4) + al(T * W.aq_s) +
-                        al(T * (size_t) g.n_expert * f4) + 2 * al(T * FF * f4) + 2 * al(T * (size_t) g.n_ff_dense * f4) +
-                        al(T * W.dhq_s) + al(TS * E * f4) + al(TS * W.xq_s) + al(TL * (size_t) g.n_vocab * f4) +
+    const size_t need = 2 * al(TW * hcE * f4) + al(TW * E * f4) * 3 + al(TW * 8 * f4) * 2 + al(TW * 16 * f4) +
+                        al(TW * W.xq_s) + al(TW * W.gq_s) + 2 * al(TW * (size_t) g.q_lora * f4) + al(TW * W.qrq_s) +
+                        al(TW * (size_t) g.kv_lora * f4) + 2 * al(TW * (size_t) g.idx_key * f4) +
+                        al(TW * (size_t) g.idx_heads * f4) + al(TW * (size_t) g.n_head * g.qk_nope * f4) +
+                        al(TW * (size_t) g.idx_heads * g.idx_key * f4) + al(TW * W.aq_s) +
+                        al(TW * (size_t) g.n_expert * f4) + 2 * al(TW * FF * f4) + 2 * al(TW * (size_t) g.n_ff_dense * f4) +
+                        al(TW * W.dhq_s) + al(TS * E * f4) + al(TS * W.xq_s) + al(TL * (size_t) g.n_vocab * f4) +
                         al(TS * sizeof(int)) + al(TS * E * f4) + al((size_t) n_kda * W.kin_layer * f4) +
                         // the absorbed MLA's rows and the tokens' cells
-                        2 * al(T * (size_t) g.n_head * g.kv_lora * f4) + al(T * (size_t) g.n_sel_max() * sizeof(int)) +
+                        2 * al(TW * (size_t) g.n_head * g.kv_lora * f4) + al(TW * (size_t) g.n_sel_max() * sizeof(int)) +
                         // the batched MoE
                         2 * al(T * 8 * 8) + 2 * al(T * 8 * f4) + al(T * E * f4) + al(T * f4) +
                         al(T * ((size_t) FF / 32 * q8)) + al(T * E * f4) + al(T * 8 * ((size_t) g.n_ff_exp / 32 * q8)) +
                         al(T * 8 * E * f4) + 2 * al(T * 8 * 8) + 6 * al((T * 8 + 1) * f4) + al(256) + al(T * 64) +
-                        al(T * ((4 * E / 512) * 26 + 64) * f4) + al(T * 64) +   // each token's hc partials and counter
+                        al(TW * ((4 * E / 512) * 26 + 64) * f4) + al(TW * 64) +   // each token's hc partials and counter
                         (exl3_ ? al(T * 8 * (size_t) g.n_ff_exp * f4) : 0);
     if (cudaMalloc(&W.arena, need) != cudaSuccess) {
         cudaGetLastError();
@@ -297,40 +299,40 @@ bool Glm5Model::win_alloc(int tmax, std::string& err) {
         return false;
     }
     uint8_t* at = (uint8_t*) W.arena;
-    for (auto& r : W.R) r = take_f(at, T * hcE);
-    W.x = take_f(at, T * E);
-    W.mixer = take_f(at, T * E);
-    W.ffn = take_f(at, T * E);
-    W.pre = take_f(at, T * 8);
-    W.post = take_f(at, T * 8);
-    W.comb = take_f(at, T * 16);
-    W.xq = take_b(at, T * W.xq_s);
-    W.gated_q = take_b(at, T * W.gq_s);
-    W.qr_raw = take_f(at, T * g.q_lora);
-    W.qr = take_f(at, T * g.q_lora);
-    W.qr_q = take_b(at, T * W.qrq_s);
-    W.kv_raw = take_f(at, T * g.kv_lora);
-    W.ik_raw = take_f(at, T * g.idx_key);
-    W.ig_raw = take_f(at, T * g.idx_key);
-    W.iw = take_f(at, T * g.idx_heads);
-    W.q = take_f(at, T * g.n_head * g.qk_nope);
-    W.iq = take_f(at, T * g.idx_heads * g.idx_key);
-    W.attn_q = take_b(at, T * W.aq_s);
-    W.rlog = take_f(at, T * g.n_expert);
-    W.sh_g = take_f(at, T * FF);
-    W.sh_u = take_f(at, T * FF);
-    W.dg = take_f(at, T * g.n_ff_dense);
-    W.du = take_f(at, T * g.n_ff_dense);
-    W.dhq = take_b(at, T * W.dhq_s);
+    for (auto& r : W.R) r = take_f(at, TW * hcE);
+    W.x = take_f(at, TW * E);
+    W.mixer = take_f(at, TW * E);
+    W.ffn = take_f(at, TW * E);
+    W.pre = take_f(at, TW * 8);
+    W.post = take_f(at, TW * 8);
+    W.comb = take_f(at, TW * 16);
+    W.xq = take_b(at, TW * W.xq_s);
+    W.gated_q = take_b(at, TW * W.gq_s);
+    W.qr_raw = take_f(at, TW * g.q_lora);
+    W.qr = take_f(at, TW * g.q_lora);
+    W.qr_q = take_b(at, TW * W.qrq_s);
+    W.kv_raw = take_f(at, TW * g.kv_lora);
+    W.ik_raw = take_f(at, TW * g.idx_key);
+    W.ig_raw = take_f(at, TW * g.idx_key);
+    W.iw = take_f(at, TW * g.idx_heads);
+    W.q = take_f(at, TW * g.n_head * g.qk_nope);
+    W.iq = take_f(at, TW * g.idx_heads * g.idx_key);
+    W.attn_q = take_b(at, TW * W.aq_s);
+    W.rlog = take_f(at, TW * g.n_expert);
+    W.sh_g = take_f(at, TW * FF);
+    W.sh_u = take_f(at, TW * FF);
+    W.dg = take_f(at, TW * g.n_ff_dense);
+    W.du = take_f(at, TW * g.n_ff_dense);
+    W.dhq = take_b(at, TW * W.dhq_s);
     W.head_x = take_f(at, TS * E);
     W.head_xq = take_b(at, TS * W.xq_s);
     W.logits = take_f(at, TL * g.n_vocab);
     W.tok = (int*) take_b(at, TS * sizeof(int));
     W.emb = take_f(at, TS * E);
     W.kin = n_kda > 0 ? take_f(at, (size_t) n_kda * W.kin_layer) : nullptr;
-    W.q_abs = take_f(at, T * (size_t) g.n_head * g.kv_lora);
-    W.ctx = take_f(at, T * (size_t) g.n_head * g.kv_lora);
-    W.cells = (int*) take_b(at, T * (size_t) g.n_sel_max() * sizeof(int));
+    W.q_abs = take_f(at, TW * (size_t) g.n_head * g.kv_lora);
+    W.ctx = take_f(at, TW * (size_t) g.n_head * g.kv_lora);
+    W.cells = (int*) take_b(at, TW * (size_t) g.n_sel_max() * sizeof(int));
     W.mplan_ptr = (unsigned long long*) take_b(at, T * 8 * 8);
     W.mfetch = (unsigned long long*) take_b(at, T * 8 * 8);
     W.mplan_w = take_f(at, T * 8);
@@ -353,9 +355,9 @@ bool Glm5Model::win_alloc(int tmax, std::string& err) {
     W.scr = (unsigned int*) take_b(at, 256);
     W.cpu_seq_w = (unsigned int*) take_b(at, T * 64);
     W.hc_part_n = (4 * E / 512) * 26 + 64;   // (as the token path's F->part)
-    W.hc_part = take_f(at, T * W.hc_part_n);
-    W.hc_ctr = (uint8_t*) take_b(at, T * 64);
-    cudaMemset(W.hc_ctr, 0, T * 64);
+    W.hc_part = take_f(at, TW * W.hc_part_n);
+    W.hc_ctr = (uint8_t*) take_b(at, TW * 64);
+    cudaMemset(W.hc_ctr, 0, TW * 64);
     if (exl3_) W.wh = take_f(at, T * 8 * (size_t) g.n_ff_exp);
     cudaMemset(W.cpu_seq_w, 0, T * 64);
     cudaMemset(W.mcpu_flag, 0, T * f4);
