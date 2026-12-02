@@ -3489,11 +3489,14 @@ void Glm5Model::win_cpu_merged(int il, int nb, const gf::MoeRequest* const* rq, 
     constexpr int kMaxE = kMaxW * 8;
     const auto t0 = std::chrono::steady_clock::now();
     // the tokens' CPU experts in plan order (their sums' order), each entry mapped to its distinct expert
-    int ne[kMaxW] = {};
+    int ne[kMaxW];
+    for (int j = 0; j < nb; ++j) ne[j] = 0;
     float w[kMaxW][8];
     int ent[kMaxW][8];
     const uint8_t* ublob[kMaxE];
-    int u_n[kMaxE] = {}, u_ent[kMaxE][kMaxW];
+    int u_n[kMaxE];
+    uint16_t ent_u[kMaxE], ent_id[kMaxE];
+    int n_active = 0;
     int nu = 0;
     for (int j = 0; j < nb; ++j)
         for (int i = 0; i < K; ++i)
@@ -3504,9 +3507,19 @@ void Glm5Model::win_cpu_merged(int il, int nb, const gf::MoeRequest* const* rq, 
                 ent[j][ne[j]++] = e;
                 int u = 0;
                 while (u < nu && ublob[u] != b) ++u;
-                if (u == nu) ublob[nu++] = b;
-                u_ent[u][u_n[u]++] = e;
+                if (u == nu) { ublob[nu] = b; u_n[nu++] = 0; }
+                ent_u[n_active] = (uint16_t) u;
+                ent_id[n_active++] = (uint16_t) e;
+                ++u_n[u];
             }
+    uint16_t u_off[kMaxE + 1], u_flat[kMaxE];
+    u_off[0] = 0;
+    for (int u = 0; u < nu; ++u) u_off[u + 1] = (uint16_t) (u_off[u] + u_n[u]);
+    {
+        uint16_t fill[kMaxE];
+        for (int u = 0; u < nu; ++u) fill[u] = u_off[u];
+        for (int a = 0; a < n_active; ++a) u_flat[fill[ent_u[a]]++] = ent_id[a];
+    }
     const size_t act_b = kc::kNativeActBytes, h_b = kc::kNativeHBytes;
     if (!Ly.exl3)
         for (int j = 0; j < nb; ++j) kc::native_quant_act(nf, rq[j]->x, C.act.data() + (size_t) j * act_b);
@@ -3558,22 +3571,22 @@ void Glm5Model::win_cpu_merged(int il, int nb, const gf::MoeRequest* const* rq, 
             const void* a[kMaxW];
             float* o[kMaxW];
             for (int k = 0; k < u_n[u]; ++k) {
-                a[k] = C.act.data() + (size_t) (u_ent[u][k] / 8) * act_b;
-                o[k] = C.ff.data() + (size_t) u_ent[u][k] * n_ff;
+                a[k] = C.act.data() + (size_t) (u_flat[u_off[u] + k] / 8) * act_b;
+                o[k] = C.ff.data() + (size_t) (int) u_flat[u_off[u] + k] * n_ff;
             }
             kc::native_gu_rows_split(nf, ublob[u], ublob[u] + Ly.gu_bytes, a, u_n[u], o, r0, r1, g.swiglu_exp);
         });
         for (int k = 0; k < n; ++k)
             for (int q = 0; q < u_n[hu[k]]; ++q) {
-                const int e = u_ent[hu[k]][q];
+                const int e = (int) u_flat[u_off[hu[k]] + q];
                 kc::native_quant_h(nf, C.ff.data() + (size_t) e * n_ff, C.hq.data() + (size_t) e * h_b);
             }
         pieces(n_embd, [&](int u, int r0, int r1) {
             const void* hh[kMaxW];
             float* o[kMaxW];
             for (int k = 0; k < u_n[u]; ++k) {
-                hh[k] = C.hq.data() + (size_t) u_ent[u][k] * h_b;
-                o[k] = C.dn.data() + (size_t) u_ent[u][k] * n_embd;
+                hh[k] = C.hq.data() + (size_t) (int) u_flat[u_off[u] + k] * h_b;
+                o[k] = C.dn.data() + (size_t) (int) u_flat[u_off[u] + k] * n_embd;
             }
             kc::native_down_rows_split(nf, ublob[u] + Ly.down_off, hh, u_n[u], o, r0, r1);
         });
@@ -3599,38 +3612,38 @@ void Glm5Model::win_cpu_merged(int il, int nb, const gf::MoeRequest* const* rq, 
         const int n = nh[h];
         if (n == 0) return;
         const auto ents = [&](int u, X3Rows* R) {
-            for (int k = 0; k < u_n[u]; ++k) R[k] = x3_rows(u_ent[u][k]);
+            for (int k = 0; k < u_n[u]; ++k) R[k] = x3_rows((int) u_flat[u_off[u] + k]);
         };
         x3_jobs_tail(pool, n, n_embd, n_ff, [&](int i, int r, int q) {
             const int u = hu[i];
-            X3Rows R[kMaxW] = {};
+            X3Rows R[kMaxW];
             const float* x[kMaxW];
             ents(u, R);
-            for (int k = 0; k < u_n[u]; ++k) x[k] = rq[u_ent[u][k] / 8]->x;
+            for (int k = 0; k < u_n[u]; ++k) x[k] = rq[(int) u_flat[u_off[u] + k] / 8]->x;
             x3_gate_up_prep(R, x, u_n[u], x3_p(u, r), r, q);
         }, [&](int i, int r, int q, int c0, int c1) {
             const int u = hu[i];
-            X3Rows R[kMaxW] = {};
+            X3Rows R[kMaxW];
             ents(u, R);
             x3_gate_up_rows(R, u_n[u], x3_p(u, r), r, q, c0, c1);
         }, [&](int i, int q) {
             const int u = hu[i];
-            X3Rows R[kMaxW] = {};
+            X3Rows R[kMaxW];
             ents(u, R);
             const kc::Exl3Part pt[3] = {x3_p(u, 0), x3_p(u, 1), x3_p(u, 2)};
             x3_down_prep(R, u_n[u], pt, q, g.swiglu_exp);
         }, [&](int i, int q, int c0, int c1) {
             const int u = hu[i];
-            X3Rows R[kMaxW] = {};
+            X3Rows R[kMaxW];
             ents(u, R);
             x3_down_rows(R, u_n[u], x3_p(u, 2), q, c0, c1);
         }, [&](int i, int b) {
             const int u = hu[i];
-            for (int k = 0; k < u_n[u]; ++k) x3_down_block(x3_rows(u_ent[u][k]), x3_p(u, 2), b);
+            for (int k = 0; k < u_n[u]; ++k) x3_down_block(x3_rows((int) u_flat[u_off[u] + k]), x3_p(u, 2), b);
         }, with_tail ? nb : 0, [&](int i) {
             const int u = hu[i];
             for (int k = 0; k < u_n[u]; ++k)
-                tok_rem[u_ent[u][k] / 8].v.fetch_sub(1, std::memory_order_release);
+                tok_rem[(int) u_flat[u_off[u] + k] / 8].v.fetch_sub(1, std::memory_order_release);
         }, [&](int j) {
             while (tok_rem[j].v.load(std::memory_order_acquire) > 0) glmfast::cpu_relax();
             float* out = ans[j]->part;

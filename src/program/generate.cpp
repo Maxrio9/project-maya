@@ -2937,9 +2937,14 @@ static int glm_pack_generate(const Options& o) {
         std::vector<uint8_t> df_valid((size_t) n, 0);
         std::vector<int32_t> written, last((size_t) n, -1);
         std::vector<char> ended((size_t) n, 0);
+        static const bool df_waterfill = [] {
+            const char* v = std::getenv("MAYA_GLM_MULTI_DFLASH_WATERFILL");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
         const int D = dflash_rows
-                          ? std::max(1, std::min(model.mtpw_window() - 1,
-                                                 maya::core::Glm5Model::rows_max() / std::max(1, n) - 1))
+                          ? (df_waterfill ? std::max(1, model.mtpw_window() - 1)
+                                          : std::max(1, std::min(model.mtpw_window() - 1,
+                                                                 maya::core::Glm5Model::rows_max() / std::max(1, n) - 1)))
                           : maya::core::Glm5Model::multi_mtp_setting();
         for (int i = 0, row = 0; i < n; row += w.counts[(size_t) i], ++i) {
             Gen& g = *w.g[(size_t) i];
@@ -3591,8 +3596,14 @@ static int glm_pack_generate(const Options& o) {
                 for (int j = 0; j < gs && at < rdy.size(); ++j) w.g.push_back(rdy[at++]);
                 if (use_df_win && !w.g.empty()) {
                     const int n_wg = (int) w.g.size();
-                    const int df_d_max = std::max(1, std::min(model.mtpw_window() - 1,
-                                                              maya::core::Glm5Model::rows_max() / std::max(1, n_wg) - 1));
+                    static const bool df_waterfill_w = [] {
+                        const char* v = std::getenv("MAYA_GLM_MULTI_DFLASH_WATERFILL");
+                        return v == nullptr || std::atoi(v) != 0;
+                    }();
+                    const int df_d_max = df_waterfill_w
+                                             ? std::max(1, model.mtpw_window() - 1)
+                                             : std::max(1, std::min(model.mtpw_window() - 1,
+                                                                    maya::core::Glm5Model::rows_max() / std::max(1, n_wg) - 1));
                     const float p_min_df = o.spec_min_p_set ? (float) o.spec_min_p : -1.0f;
                     for (Gen* gp : w.g) {
                         const int64_t pos = model.seq_pos(gp->ctx);

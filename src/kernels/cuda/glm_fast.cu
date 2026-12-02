@@ -5223,7 +5223,8 @@ struct RouteWinArgs {
     int par_w;
 };
 
-__global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(const MAYA_GRID_CONSTANT RouteWinArgs a) {
+template <int MaxT>
+__global__ void __launch_bounds__(ROUTE_THREADS, 2) moe_route_win_global_kernel(const MAYA_GRID_CONSTANT RouteWinArgs a) {
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     constexpr int kRouteWarps = ROUTE_THREADS >> 5;
     if (a.par_x && (int) blockIdx.x >= 1 && (int) blockIdx.x <= a.T) {
@@ -5268,28 +5269,28 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
     __shared__ float s_bv[32];
     __shared__ int s_bi[32];
     __shared__ int s_ids_t[8];
-    __shared__ int s_w_ids[kMaxWinTokens][8];
-    __shared__ float s_w_w[kMaxWinTokens][8];
-    __shared__ unsigned long long s_w_tab[kMaxWinTokens][8], s_w_rtab[kMaxWinTokens][8];
-    __shared__ unsigned int s_w_cnt[kMaxWinTokens][8];
-    __shared__ uint8_t s_w_ho[kMaxWinTokens][8];
-    __shared__ int s_w_bad[kMaxWinTokens];
-    __shared__ int s_w_umap[kMaxWinTokens][8];
-    __shared__ int s_u_eid[kMaxWinTokens * 8];
-    __shared__ uint8_t s_u_freq[kMaxWinTokens * 8], s_u_promo[kMaxWinTokens * 8], s_u_claimed[kMaxWinTokens * 8];
-    __shared__ unsigned int s_u_rc[kMaxWinTokens * 8];
-    __shared__ unsigned long long s_u_rtab[kMaxWinTokens * 8], s_u_ptr[kMaxWinTokens * 8];
+    __shared__ int s_w_ids[MaxT][8];
+    __shared__ float s_w_w[MaxT][8];
+    __shared__ unsigned long long s_w_tab[MaxT][8], s_w_rtab[MaxT][8];
+    __shared__ unsigned int s_w_cnt[MaxT][8];
+    __shared__ uint8_t s_w_ho[MaxT][8];
+    __shared__ int s_w_bad[MaxT];
+    __shared__ int s_w_umap[MaxT][8];
+    __shared__ int s_u_eid[MaxT * 8];
+    __shared__ uint8_t s_u_freq[MaxT * 8], s_u_promo[MaxT * 8], s_u_claimed[MaxT * 8];
+    __shared__ unsigned int s_u_rc[MaxT * 8];
+    __shared__ unsigned long long s_u_rtab[MaxT * 8], s_u_ptr[MaxT * 8];
     __shared__ unsigned long long s_sp[kSpares];
     __shared__ int s_scr_eid[16];
     __shared__ int16_t s_eid_to_u[512];
     __shared__ unsigned int s_u, s_seq_base;
-    __shared__ unsigned long long s_plan_w[kMaxWinTokens][8], s_fsrc_w[kMaxWinTokens][8], s_pp_w[kMaxWinTokens][8],
-        s_cs_w[kMaxWinTokens][8];
-    __shared__ unsigned int s_mask_w[kMaxWinTokens], s_fetch_w[kMaxWinTokens], s_promo_w[kMaxWinTokens],
-        s_cpu_w[kMaxWinTokens];
+    __shared__ unsigned long long s_plan_w[MaxT][8], s_fsrc_w[MaxT][8], s_pp_w[MaxT][8],
+        s_cs_w[MaxT][8];
+    __shared__ unsigned int s_mask_w[MaxT], s_fetch_w[MaxT], s_promo_w[MaxT],
+        s_cpu_w[MaxT];
     __shared__ int s_bad;
-    __shared__ MoeRequest* s_pub_rq[kMaxWinTokens];
-    __shared__ unsigned int s_pub_seq[kMaxWinTokens];
+    __shared__ MoeRequest* s_pub_rq[MaxT];
+    __shared__ unsigned int s_pub_seq[MaxT];
     constexpr int kHeadWords = (int) (offsetof(MoeRequest, x) / 8);
     __shared__ unsigned long long s_rq_w[kRouteWarps][kHeadWords];
     unsigned long long* const s_plan = s_plan_w[0];
@@ -5318,7 +5319,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
 
     const size_t lk = (size_t) a.layer * E;
     const int win_n = a.t0 + a.T;
-    const bool use_parw_p1 = a.par_w && E <= 512 && a.T >= 6 && a.T <= kMaxWinTokens && a.k <= 8 && s_bad == 0 &&
+    const bool use_parw_p1 = a.par_w && E <= 512 && a.T >= 6 && a.T <= MaxT && a.k <= 8 && s_bad == 0 &&
                              !(a.md.dcnt != nullptr && ((s_seq_base & 4095u) + (unsigned int) a.T) >= 4096u);
 
     // Pass 1: top-k selection, weight normalization, VRAM/RAM table lookup & dcnt updates for all T tokens
@@ -5584,7 +5585,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
     __syncthreads();
 
     // Pass 2: emit per-token plans, fetch lists (deduplicated), and host ring requests
-    const bool use_parw_p2 = a.par_w && a.T <= kMaxWinTokens && a.k <= 8 && s_bad == 0;
+    const bool use_parw_p2 = a.par_w && a.T <= MaxT && a.k <= 8 && s_bad == 0;
     if (use_parw_p2) {
         if (tid == 0) {
             for (int ti = 0; ti < a.T; ++ti) {
@@ -6410,14 +6411,15 @@ __global__ void __launch_bounds__(256) moe_fetch_kernel(MoeDev d, int k, size_t 
     }
 }
 
+template <int MaxT>
 __global__ void __launch_bounds__(256) moe_fetch_win_kernel(const unsigned long long* fetch_src,
                                                             const unsigned long long* plan_ptr,
                                                             int n_ent, size_t n16) {
-    __shared__ unsigned long long s_src[kMaxWinTokens * 8], s_dst[kMaxWinTokens * 8];
+    __shared__ unsigned long long s_src[MaxT * 8], s_dst[MaxT * 8];
     __shared__ int s_nf;
     if (threadIdx.x == 0) {
         int nf = 0;
-        const int lim = n_ent < (kMaxWinTokens * 8) ? n_ent : (kMaxWinTokens * 8);
+        const int lim = n_ent < (MaxT * 8) ? n_ent : (MaxT * 8);
         for (int i = 0; i < lim; ++i) {
             const unsigned long long src = fetch_src[i];
             if (src != 0ull) {
@@ -9312,8 +9314,15 @@ void moe_route_win(const MoeRouteWin& in, cudaStream_t s) {
     a.parx_done = in.parx_done;
     a.par_x = (a.global_route && parx_env && in.parx_done != nullptr && sms >= 1 + in.T + in.T * sh_blocks) ? 1 : 0;
     a.par_w = (a.global_route && parw_env) ? 1 : 0;
-    if (a.global_route)
-        moe_route_win_global_kernel<<<1 + (a.par_x ? in.T : 0) + in.T * sh_blocks, ROUTE_THREADS, 0, s>>>(a);
+    if (a.global_route) {
+        const int gblocks = 1 + (a.par_x ? in.T : 0) + in.T * sh_blocks;
+        if (in.T <= 16)
+            moe_route_win_global_kernel<16><<<gblocks, ROUTE_THREADS, 0, s>>>(a);
+        else if (in.T <= 32)
+            moe_route_win_global_kernel<32><<<gblocks, ROUTE_THREADS, 0, s>>>(a);
+        else
+            moe_route_win_global_kernel<kMaxWinTokens><<<gblocks, ROUTE_THREADS, 0, s>>>(a);
+    }
     else
         moe_route_win_kernel<<<1 + in.T * sh_blocks, ROUTE_THREADS, 0, s>>>(a);
     launch_check("moe_route_win");
@@ -9417,7 +9426,13 @@ void moe_fetch_win(const unsigned long long* fetch_src, const unsigned long long
         if (sms <= 0) sms = 80;
     }
     const int blocks = (max_blocks > 0 && max_blocks < sms) ? max_blocks : sms;
-    moe_fetch_win_kernel<<<blocks, 256, 0, s>>>(fetch_src, plan_ptr, n_ent, (blob_bytes + 15) / 16);
+    const size_t n16 = (blob_bytes + 15) / 16;
+    if (n_ent <= 16 * 8)
+        moe_fetch_win_kernel<16><<<blocks, 256, 0, s>>>(fetch_src, plan_ptr, n_ent, n16);
+    else if (n_ent <= 32 * 8)
+        moe_fetch_win_kernel<32><<<blocks, 256, 0, s>>>(fetch_src, plan_ptr, n_ent, n16);
+    else
+        moe_fetch_win_kernel<kMaxWinTokens><<<blocks, 256, 0, s>>>(fetch_src, plan_ptr, n_ent, n16);
     launch_check("moe_fetch_win");
 }
 
@@ -9804,9 +9819,11 @@ constexpr int kWinEnt = kMaxWinTokens * 8;
 // the entries grouped by expert slot (in order of first appearance), each group's members in entry order (t * 8 + i)
 // (the tables in shared memory: as locals they were a 2.6 KB stack a thread, which the driver reserves for every thread
 // the device can hold - ~420 MB on a V100 - and a launch failed "out of memory" once the expert pool had the rest)
+template <int MaxT>
 __global__ void moe_win_group_kernel(const MAYA_GRID_CONSTANT MoeWin w) {
-    __shared__ unsigned long long gp[kWinEnt], pp[kWinEnt];
-    __shared__ int cnt[kWinEnt], gof[kWinEnt], fill[kWinEnt + 1];
+    constexpr int kEnt = MaxT * 8;
+    __shared__ unsigned long long gp[kEnt], pp[kEnt];
+    __shared__ int cnt[kEnt], gof[kEnt], fill[kEnt + 1];
     // the plan read by every thread at once (one thread's loads, one after another, took most of the kernel's time)
     for (int e = threadIdx.x; e < w.T * 8; e += blockDim.x) pp[e] = (e & 7) < w.k ? w.plan_ptr[e] : 0ull;
     __syncthreads();
@@ -9841,9 +9858,11 @@ __global__ void moe_win_group_kernel(const MAYA_GRID_CONSTANT MoeWin w) {
 
 // moe_win_group_kernel's grouping with a thread an entry (MAYA_GLM_ROWS_SMALL): the same groups in the same order (by
 // each plan's first entry), the same members in entry order - every array it writes, value for value
-__global__ void __launch_bounds__(kWinEnt) moe_win_group_par_kernel(const MAYA_GRID_CONSTANT MoeWin w) {
-    __shared__ unsigned long long sp[kWinEnt];
-    __shared__ int first[kWinEnt];
+template <int MaxT>
+__global__ void __launch_bounds__(MaxT * 8) moe_win_group_par_kernel(const MAYA_GRID_CONSTANT MoeWin w) {
+    constexpr int kEnt = MaxT * 8;
+    __shared__ unsigned long long sp[kEnt];
+    __shared__ int first[kEnt];
     const int e = threadIdx.x, ne = w.T * 8;
     unsigned long long p = 0ull;
     if (e < ne && (e & 7) < w.k) p = w.plan_ptr[e];
@@ -9974,8 +9993,15 @@ __global__ void moe_win_combine_kernel(const MAYA_GRID_CONSTANT MoeWin w) {
 
 bool moe_win_experts(int gu_type, int d_type, const MoeWin& w, cudaStream_t s, bool par_group) {
     if (w.T < 1 || w.T > kMaxWinTokens || w.k > 8 || w.n_ff % GU_ROWS != 0 || w.n_embd % DOWN_ROWS != 0) return false;
-    if (par_group) moe_win_group_par_kernel<<<1, kWinEnt, 0, s>>>(w);
-    else moe_win_group_kernel<<<1, 32, 0, s>>>(w);
+    if (par_group) {
+        if (w.T <= 16) moe_win_group_par_kernel<16><<<1, 128, 0, s>>>(w);
+        else if (w.T <= 32) moe_win_group_par_kernel<32><<<1, 256, 0, s>>>(w);
+        else moe_win_group_par_kernel<kMaxWinTokens><<<1, kWinEnt, 0, s>>>(w);
+    } else {
+        if (w.T <= 16) moe_win_group_kernel<16><<<1, 32, 0, s>>>(w);
+        else if (w.T <= 32) moe_win_group_kernel<32><<<1, 32, 0, s>>>(w);
+        else moe_win_group_kernel<kMaxWinTokens><<<1, 32, 0, s>>>(w);
+    }
     const int G = w.T * w.k;   // groups at most (the blocks past the real count return at once)
     const dim3 ggu((unsigned) (w.n_ff / GU_ROWS), (unsigned) G), gdn((unsigned) (w.n_embd / DOWN_ROWS), (unsigned) G);
     switch (gu_type) {
@@ -9998,81 +10024,104 @@ bool moe_win_experts(int gu_type, int d_type, const MoeWin& w, cudaStream_t s, b
 }
 
 void moe_win_group(const MoeWin& w, cudaStream_t s, bool par) {
-    if (par) moe_win_group_par_kernel<<<1, kWinEnt, 0, s>>>(w);
-    else moe_win_group_kernel<<<1, 32, 0, s>>>(w);
+    if (par) {
+        if (w.T <= 16) moe_win_group_par_kernel<16><<<1, 128, 0, s>>>(w);
+        else if (w.T <= 32) moe_win_group_par_kernel<32><<<1, 256, 0, s>>>(w);
+        else moe_win_group_par_kernel<kMaxWinTokens><<<1, kWinEnt, 0, s>>>(w);
+    } else {
+        if (w.T <= 16) moe_win_group_kernel<16><<<1, 32, 0, s>>>(w);
+        else if (w.T <= 32) moe_win_group_kernel<32><<<1, 32, 0, s>>>(w);
+        else moe_win_group_kernel<kMaxWinTokens><<<1, 32, 0, s>>>(w);
+    }
     launch_check("moe_win_group");
 }
 
+template <int MaxT>
 __global__ void moe_win_group_split_kernel(const MAYA_GRID_CONSTANT MoeWinSplit w) {
-    __shared__ unsigned long long pp[kWinEnt], fs[kWinEnt];
-    __shared__ unsigned long long gp_r[kWinEnt], gp_f[kWinEnt], fptr[kWinEnt];
-    __shared__ int cnt_r[kWinEnt], gof_r[kWinEnt], fill_r[kWinEnt + 1];
-    __shared__ int cnt_f[kWinEnt], gof_f[kWinEnt], fill_f[kWinEnt + 1];
+    constexpr int kEnt = MaxT * 8;
+    __shared__ unsigned long long pp[kEnt], gp_r[kEnt], gp_f[kEnt];
+    __shared__ uint8_t has_fs[kEnt];
+    __shared__ uint16_t cnt_r[kEnt], cnt_f[kEnt];
+    __shared__ int16_t gof[kEnt];   // -1: none, >=0: resident group, <=-2: fetched group (-2 - gof)
     const int ne = w.T * 8;
     for (int e = threadIdx.x; e < ne; e += blockDim.x) {
         const bool on = (e & 7) < w.k;
         pp[e] = on ? w.plan_ptr[e] : 0ull;
-        fs[e] = on ? w.fetch_src[e] : 0ull;
+        has_fs[e] = (on && w.fetch_src[e] != 0ull) ? (uint8_t) 1 : (uint8_t) 0;
     }
     __syncthreads();
     if (threadIdx.x != 0) return;
-    int nf = 0;
+    int ng_f = 0;
     for (int e = 0; e < ne; ++e) {
-        if (fs[e] != 0ull && pp[e] != 0ull) {
-            const unsigned long long p = pp[e];
+        const unsigned long long p = pp[e];
+        if (has_fs[e] && p != 0ull) {
             int j = 0;
-            while (j < nf && fptr[j] != p) ++j;
-            if (j == nf) fptr[nf++] = p;
+            while (j < ng_f && gp_f[j] != p) ++j;
+            if (j == ng_f) {
+                gp_f[ng_f] = p;
+                cnt_f[ng_f++] = 0;
+            }
         }
     }
-    int ng_r = 0, ng_f = 0;
+    int ng_r = 0;
     for (int e = 0; e < ne; ++e) {
-        gof_r[e] = -1;
-        gof_f[e] = -1;
+        gof[e] = (int16_t) -1;
         const unsigned long long p = pp[e];
         if (p == 0ull) continue;
-        bool is_fet = false;
-        for (int j = 0; j < nf; ++j)
-            if (fptr[j] == p) { is_fet = true; break; }
-        if (is_fet) {
-            int g = 0;
-            while (g < ng_f && gp_f[g] != p) ++g;
-            if (g == ng_f) { gp_f[ng_f] = p; cnt_f[ng_f++] = 0; }
-            ++cnt_f[g];
-            gof_f[e] = g;
+        int jf = 0;
+        while (jf < ng_f && gp_f[jf] != p) ++jf;
+        if (jf < ng_f) {
+            ++cnt_f[jf];
+            gof[e] = (int16_t) (-2 - jf);
         } else {
             int g = 0;
             while (g < ng_r && gp_r[g] != p) ++g;
-            if (g == ng_r) { gp_r[ng_r] = p; cnt_r[ng_r++] = 0; }
+            if (g == ng_r) {
+                gp_r[ng_r] = p;
+                cnt_r[ng_r++] = 0;
+            }
             ++cnt_r[g];
-            gof_r[e] = g;
+            gof[e] = (int16_t) g;
         }
     }
-    fill_r[0] = 0;
+    int off_r = 0;
     for (int g = 0; g < ng_r; ++g) {
         w.grp_ptr_res[g] = gp_r[g];
-        w.grp_start_res[g] = fill_r[g];
-        fill_r[g + 1] = fill_r[g] + cnt_r[g];
+        w.grp_start_res[g] = off_r;
+        const int c = cnt_r[g];
+        cnt_r[g] = (uint16_t) off_r;
+        off_r += c;
     }
-    w.grp_start_res[ng_r] = fill_r[ng_r];
-    for (int e = 0; e < ne; ++e)
-        if (gof_r[e] >= 0) w.grp_ent_res[fill_r[gof_r[e]]++] = e;
+    w.grp_start_res[ng_r] = off_r;
+    for (int e = 0; e < ne; ++e) {
+        const int g = gof[e];
+        if (g >= 0) w.grp_ent_res[cnt_r[g]++] = e;
+    }
     *w.n_groups_res = ng_r;
 
-    fill_f[0] = 0;
+    int off_f = 0;
     for (int g = 0; g < ng_f; ++g) {
         w.grp_ptr_fet[g] = gp_f[g];
-        w.grp_start_fet[g] = fill_f[g];
-        fill_f[g + 1] = fill_f[g] + cnt_f[g];
+        w.grp_start_fet[g] = off_f;
+        const int c = cnt_f[g];
+        cnt_f[g] = (uint16_t) off_f;
+        off_f += c;
     }
-    w.grp_start_fet[ng_f] = fill_f[ng_f];
-    for (int e = 0; e < ne; ++e)
-        if (gof_f[e] >= 0) w.grp_ent_fet[fill_f[gof_f[e]]++] = e;
+    w.grp_start_fet[ng_f] = off_f;
+    for (int e = 0; e < ne; ++e) {
+        const int g = gof[e];
+        if (g <= -2) w.grp_ent_fet[cnt_f[-2 - g]++] = e;
+    }
     *w.n_groups_fet = ng_f;
 }
 
 void moe_win_group_split(const MoeWinSplit& w, cudaStream_t s) {
-    moe_win_group_split_kernel<<<1, 32, 0, s>>>(w);
+    if (w.T <= 16)
+        moe_win_group_split_kernel<16><<<1, 32, 0, s>>>(w);
+    else if (w.T <= 32)
+        moe_win_group_split_kernel<32><<<1, 32, 0, s>>>(w);
+    else
+        moe_win_group_split_kernel<kMaxWinTokens><<<1, 32, 0, s>>>(w);
     launch_check("moe_win_group_split");
 }
 

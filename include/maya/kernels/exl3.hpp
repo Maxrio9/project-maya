@@ -73,7 +73,7 @@ struct MvJob {
     size_t xf_cs = 0, xq_cs = 0, y_cs = 0;
 };
 constexpr int kMaxMvJobs = 8;
-constexpr int kMaxMvCols = 32;   // a job's activations at most
+constexpr int kMaxMvCols = 48;   // a job's activations at most
 bool mv(const MvJob* jobs, int n, cudaStream_t s);
 /// The calling thread's launches of mv(), moe_gate_up() and moe_down() read `flag` (a device int) first and do no work
 /// while it is non-zero (glmf::set_skip's, which sets it: a pipelined window's tokens past a wrong draft); nullptr (the

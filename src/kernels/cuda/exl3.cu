@@ -3569,6 +3569,8 @@ struct Scratch {
     unsigned* cnt = nullptr;
     float* h = nullptr;
     float* u = nullptr;
+    float* win_u = nullptr;
+    size_t win_u_floats = 0;
 };
 std::mutex g_mu;
 std::map<std::pair<int, cudaStream_t>, Scratch> g_scratch;
@@ -4076,7 +4078,33 @@ bool win_experts(const WinArgs& a, cudaStream_t s) {
     Scratch* sc = scratch(s);
     if (sc == nullptr) return false;
     const int groups = (a.max_groups > 0 && a.max_groups < a.T * a.k) ? a.max_groups : a.T * a.k;
-    if ((size_t) a.T * 8 * a.n_ff > kUFloats || kCntGU + (size_t) groups * (a.n_ff / kCols) > kCounters) {
+    const size_t need_u = (size_t) a.T * 8 * a.n_ff;
+    float* u_buf = sc->u;
+    if (need_u > kUFloats) {
+        if (need_u > sc->win_u_floats) {
+            cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(s, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
+                std::fprintf(stderr, "exl3 win_experts: cannot grow scratch win_u inside a graph capture\n");
+                return false;
+            }
+            std::lock_guard<std::mutex> lk(g_mu);
+            if (need_u > sc->win_u_floats) {
+                cudaStreamSynchronize(s);
+                const size_t alloc_u = std::max(need_u, (size_t) 48 * 8 * a.n_ff);
+                float* nu = nullptr;
+                if (cudaMalloc(&nu, alloc_u * sizeof(float)) != cudaSuccess) {
+                    cudaGetLastError();
+                    std::fprintf(stderr, "exl3 win_experts: %d tokens win_u scratch resize failed\n", a.T);
+                    return false;
+                }
+                if (sc->win_u != nullptr) cudaFree(sc->win_u);
+                sc->win_u = nu;
+                sc->win_u_floats = alloc_u;
+            }
+        }
+        u_buf = sc->win_u;
+    }
+    if (kCntGU + (size_t) groups * (a.n_ff / kCols) > kCounters) {
         std::fprintf(stderr, "exl3 win_experts: %d tokens are more than the scratch takes\n", a.T);
         return false;
     }
@@ -4093,7 +4121,7 @@ bool win_experts(const WinArgs& a, cudaStream_t s) {
     w.x = a.x;
     w.x_stride = a.x_stride;
     w.h = a.h;
-    w.u = sc->u;
+    w.u = u_buf;
     w.cnt_gu = sc->cnt + kCntGU;
     w.part = a.part;
     w.sh_out = a.sh_out;
