@@ -22,6 +22,7 @@
 #include "maya/artifact/gguf_reader.hpp"
 #include "maya/core/glm_model.hpp"
 #include "maya/kernels/glm_fast.hpp"
+#include "maya/kernels/exl3.hpp"
 #include "maya/kernels/iq_kernels.hpp"
 
 #include "ggml.h"
@@ -255,6 +256,16 @@ __global__ void rms_rows_skip0_q8_1_batch_kernel(const float* __restrict__ h, in
         if (yr != nullptr) yr[idx] = v;
         dflash_q8_1_store_warp(v, yqr + base / 32, lane);
     }
+}
+
+__global__ void fill_batch_emb_kernel(const float* __restrict__ anc, const float* __restrict__ mask,
+                                      float* __restrict__ bh, int B, int E) {
+    const int tb = (int) blockIdx.y;
+    const int c = tb / B, t = tb % B;
+    const int i = ((int) blockIdx.x * blockDim.x + (int) threadIdx.x) * 4;
+    if (i >= E) return;
+    const float* src = (t == 0) ? (anc + (size_t) c * E + i) : (mask + i);
+    *reinterpret_cast<float4*>(bh + (size_t) tb * E + i) = *reinterpret_cast<const float4*>(src);
 }
 
 // per head (blockIdx.x) of row blockIdx.y: rms over the head * w, then NeoX rope at position pos0 + row
@@ -1300,6 +1311,18 @@ struct GlmDflash::Impl {
     InjRowMeta* binj_meta_d = nullptr;
     InjRowMeta* binj_meta_h = nullptr;
     cudaEvent_t binj_ev = nullptr;
+    float* bmask_d = nullptr;
+    bool bmask_ready = false;
+#if !defined(MAYA_USE_HIP)
+    struct BatchDraftGraph {
+        int n_conv = 0, B = 0, max_splits = 0, head_type = 0;
+        const void* head_w = nullptr;
+        cudaStream_t s = nullptr;
+        cudaGraphExec_t exec = nullptr;
+    };
+    std::vector<BatchDraftGraph> bgraphs;
+    bool bgraph_disabled = false;
+#endif
 
     size_t q8(int n) const { return (size_t) n / 32 * 36; }
 };
@@ -1342,6 +1365,8 @@ GlmDflash::~GlmDflash() {
     for (auto& g : d_->graphs)
         for (cudaGraphExec_t e : g.exec)
             if (e) cudaGraphExecDestroy(e);
+    for (auto& bg : d_->bgraphs)
+        if (bg.exec) cudaGraphExecDestroy(bg.exec);
 #endif
     for (cudaEvent_t e : d_->head_ev)
         if (e) cudaEventDestroy(e);
@@ -1442,7 +1467,8 @@ bool GlmDflash::ensure_slots(int n_slots, std::string& err) {
             al(max_n * sizeof(int)) + al(max_n * f4) +
             al((size_t) max_g * kAttnSplits * (size_t) m.n_kv * kAttnQ * kAttnPart * f4) +
             al((size_t) max_g * sizeof(BatchSlotMeta)) +
-            al((size_t) kInjRows * sizeof(InjRowMeta));
+            al((size_t) kInjRows * sizeof(InjRowMeta)) +
+            al((size_t) m.E * f4);
         if (!ck(cudaMalloc(&m.bbuf, need), "multi-slot batch buffers", err)) {
             cudaSetDevice(cur);
             return false;
@@ -1478,6 +1504,8 @@ bool GlmDflash::ensure_slots(int n_slots, std::string& err) {
         m.battn_part = tf((size_t) max_g * kAttnSplits * (size_t) m.n_kv * kAttnQ * kAttnPart);
         m.bmeta_d = (BatchSlotMeta*) tb((size_t) max_g * sizeof(BatchSlotMeta));
         m.binj_meta_d = (InjRowMeta*) tb((size_t) kInjRows * sizeof(InjRowMeta));
+        m.bmask_d = (float*) tb((size_t) m.E * f4);
+        m.bmask_ready = false;
         if ((size_t) (p - (uint8_t*) m.bbuf) > need ||
             !ck(cudaHostAlloc((void**) &m.bemb_h, max_B * (size_t) m.E * f4, cudaHostAllocPortable), "batch emb_h", err) ||
             !ck(cudaHostAlloc((void**) &m.btok_h, max_n * sizeof(int), cudaHostAllocPortable), "batch tok_h", err) ||
@@ -2733,14 +2761,15 @@ bool GlmDflash::draft_batch(const int* slots, const int32_t* anchors, const int6
         m.mask_row.resize((size_t) E);
         tt->to_float(emb + (size_t) m.mask_tok * row_b, m.mask_row.data(), E);
     }
-    cudaEventSynchronize(m.bemb_ev);
-    for (int c = 0; c < n_conv; ++c) {
-        float* dst = m.bemb_h + (size_t) c * B * E;
-        tt->to_float(emb + (size_t) anchors[c] * row_b, dst, E);
-        for (int t = 1; t < B; ++t) std::memcpy(dst + (size_t) t * E, m.mask_row.data(), (size_t) E * sizeof(float));
+    if (!m.bmask_ready && m.bmask_d != nullptr) {
+        cudaMemcpyAsync(m.bmask_d, m.mask_row.data(), (size_t) E * sizeof(float), cudaMemcpyHostToDevice, s);
+        m.bmask_ready = true;
     }
+    cudaEventSynchronize(m.bemb_ev);
+    for (int c = 0; c < n_conv; ++c)
+        tt->to_float(emb + (size_t) anchors[c] * row_b, m.bemb_h + (size_t) c * E, E);
     const int TB = n_conv * B, TN = n_conv * n;
-    cudaMemcpyAsync(m.bh, m.bemb_h, (size_t) TB * E * sizeof(float), cudaMemcpyHostToDevice, s);
+    cudaMemcpyAsync(m.bx, m.bemb_h, (size_t) n_conv * E * sizeof(float), cudaMemcpyHostToDevice, s);
     cudaMemcpyAsync(m.bmeta_d, m.bmeta_h, (size_t) n_conv * sizeof(BatchSlotMeta), cudaMemcpyHostToDevice, s);
     cudaEventRecord(m.bemb_ev, s);
 
@@ -2756,55 +2785,6 @@ bool GlmDflash::draft_batch(const int* slots, const int32_t* anchors, const int6
         j.y_cstride = (int64_t) ys;
         return j;
     };
-    const float scale = 1.0f / std::sqrt((float) kHeadDim);
-    const size_t part_stride = (size_t) kAttnSplits * m.n_kv * kAttnQ * kAttnPart;
-    for (int il = 0; il < m.n_layer; ++il) {
-        const auto& Ly = m.L[(size_t) il];
-        rms_rows_q8_1_kernel<<<TB, 256, 0, s>>>(m.bh, E, Ly.attn_norm, m.eps, E, m.bx, E, (BlkQ8_1*) m.bxq);
-        gf::MvJob jc = cols(job(Ly.attn_conv, m.bxq, m.bx, m.bcbuf), TB, m.q8(E), cd);
-        if (!gf::mv_wide(&jc, 1, s)) { err = "glm dflash: attn conv proj (batch)"; return false; }
-        const bool need_qkv_xf = xf_for(Ly.q.type, m.bxc) != nullptr || xf_for(Ly.k.type, m.bxc) != nullptr ||
-                                 xf_for(Ly.v.type, m.bxc) != nullptr;
-        conv_q8_1_batch_kernel<<<dim3(E / 256, TB), 256, 0, s>>>(
-            m.bx, m.bcbuf, cd, Ly.attn_base, E, m.taps, m.group, B, need_qkv_xf ? m.bxc : nullptr, (BlkQ8_1*) m.bxq);
-        gf::MvJob j3[3] = {cols(job(Ly.q, m.bxq, m.bxc, m.bq), TB, m.q8(E), qd),
-                           cols(job(Ly.k, m.bxq, m.bxc, m.bkb), TB, m.q8(E), kvd),
-                           cols(job(Ly.v, m.bxq, m.bxc, m.bvb), TB, m.q8(E), kvd)};
-        if (!gf::mv_wide(j3, 3, s)) { err = "glm dflash: q / k / v (batch)"; return false; }
-        qk_norm_rope_batch_kernel<<<dim3(m.n_head + m.n_kv, TB), kHeadDim / 2, 0, s>>>(
-            m.bq, m.n_head, Ly.q_norm, m.bkb, m.n_kv, Ly.k_norm, m.eps, B, m.rope_base, m.bmeta_d);
-        const size_t lay = (size_t) il * m.ring * kvd;
-        attn_split_batch_kernel<<<dim3(m.n_kv, max_splits, n_conv), 256, 0, s>>>(
-            m.bq, (size_t) B * qd, m.bkb, (size_t) B * kvd, m.bvb, lay, B, m.n_head, m.n_kv, m.ring, m.window, scale,
-            m.battn_part, part_stride, m.bmeta_d);
-        const bool need_o_xf = xf_for(Ly.o.type, m.ba) != nullptr;
-        attn_merge_batch_kernel<<<dim3(m.n_head, TB), kHeadDim, 0, s>>>(
-            m.battn_part, part_stride, B, m.n_head, m.n_kv, need_o_xf ? m.ba : nullptr, (BlkQ8_1*) m.baq, m.bmeta_d);
-        gf::MvJob jo = cols(job(Ly.o, m.baq, m.ba, m.bo), TB, m.q8(qd), E);
-        if (!gf::mv_wide(&jo, 1, s)) { err = "glm dflash: attn output (batch)"; return false; }
-        conv_add_batch_kernel<<<dim3(E / 256, TB), 256, 0, s>>>(
-            m.bo, m.bcbuf, cd, Ly.attn_base, E, m.taps, m.group, B, m.bh);
-
-        rms_rows_q8_1_kernel<<<TB, 256, 0, s>>>(m.bh, E, Ly.ffn_norm, m.eps, E, m.bx, E, (BlkQ8_1*) m.bxq);
-        gf::MvJob jf = cols(job(Ly.ffn_conv, m.bxq, m.bx, m.bcbuf), TB, m.q8(E), cd);
-        if (!gf::mv_wide(&jf, 1, s)) { err = "glm dflash: ffn conv proj (batch)"; return false; }
-        const bool need_gu_xf = xf_for(Ly.gate.type, m.bxc) != nullptr || xf_for(Ly.up.type, m.bxc) != nullptr;
-        conv_q8_1_batch_kernel<<<dim3(E / 256, TB), 256, 0, s>>>(
-            m.bx, m.bcbuf, cd, Ly.ffn_base, E, m.taps, m.group, B, need_gu_xf ? m.bxc : nullptr, (BlkQ8_1*) m.bxq);
-        gf::MvJob j2[2] = {cols(job(Ly.gate, m.bxq, m.bxc, m.bgt), TB, m.q8(E), m.n_ff),
-                           cols(job(Ly.up, m.bxq, m.bxc, m.bup), TB, m.q8(E), m.n_ff)};
-        if (!gf::mv_wide(j2, 2, s)) { err = "glm dflash: ffn gate / up (batch)"; return false; }
-        const bool need_dn_xf = xf_for(Ly.down.type, m.bact) != nullptr;
-        silu_mul_q8_1_kernel<<<(TB * m.n_ff) / 256, 256, 0, s>>>(
-            m.bgt, m.bup, need_dn_xf ? m.bact : nullptr, (BlkQ8_1*) m.bactq);
-        gf::MvJob jd = cols(job(Ly.down, m.bactq, m.bact, m.bo), TB, m.q8(m.n_ff), E);
-        if (!gf::mv_wide(&jd, 1, s)) { err = "glm dflash: ffn down (batch)"; return false; }
-        conv_add_batch_kernel<<<dim3(E / 256, TB), 256, 0, s>>>(
-            m.bo, m.bcbuf, cd, Ly.ffn_base, E, m.taps, m.group, B, m.bh);
-    }
-
-    rms_rows_skip0_q8_1_batch_kernel<<<TN, 256, 0, s>>>(
-        m.bh, n, B, m.out_norm, m.eps, E, m.bx, (BlkQ8_1*) m.bxq);
     gf::MvJob jh{head.q, m.bxq, m.bx, m.blogits, nullptr, 1.0f, head.type, E, m.V};
     if (head.type == 0) jh.w = head.f32;
     jh.ncol = TN;
@@ -2812,21 +2792,143 @@ bool GlmDflash::draft_batch(const int* slots, const int32_t* anchors, const int6
     jh.xq_cstride = (int64_t) m.q8(E);
     jh.xf_cstride = E;
     jh.y_cstride = m.V;
-    gf::MvJob jg = cols(job(m.sel_hidden, m.bxq, m.bx, m.bsg), TN, m.q8(E), m.rank);
-    if (!gf::mv_wide(&jh, 1, s) || !gf::mv_wide(&jg, 1, s)) {
-        err = "glm dflash: the head / selector gate (batch, head type " + std::to_string(head.type) + ")";
-        return false;
-    }
+    const float scale = 1.0f / std::sqrt((float) kHeadDim);
+    const size_t part_stride = (size_t) kAttnSplits * m.n_kv * kAttnQ * kAttnPart;
     const int slice = (m.V + kTopKSlices - 1) / kTopKSlices;
-    topk_part_kernel<<<dim3(kTopKSlices, TN), 256, (size_t) slice * sizeof(float), s>>>(
-        m.blogits, m.V, m.top_k, slice, m.bpart_id, m.bpart_lg, kTopKSlices, 0);
-    topk_merge_kernel<<<TN, 32, (size_t) kTopKSlices * m.top_k * (sizeof(float) + sizeof(int)), s>>>(
-        m.bpart_id, m.bpart_lg, m.top_k, m.bsel_id, m.bsel_lg);
-    walk_batch_kernel<<<n_conv, m.rank, 0, s>>>(
-        m.bsel_id, m.bsel_lg, m.bsg, m.top_k, m.rank, m.sel_prev, m.sel_next, m.sel_type, n, m.btok, m.bconf,
-        m.bmeta_d);
-    cudaMemcpyAsync(m.btok_h, m.btok, (size_t) TN * sizeof(int), cudaMemcpyDeviceToHost, s);
-    cudaMemcpyAsync(m.bconf_h, m.bconf, (size_t) TN * sizeof(float), cudaMemcpyDeviceToHost, s);
+
+    static const bool bgraph_env = [] {
+        const char* v = getenv("MAYA_GLM_DFLASH_BGRAPH");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+#if !defined(MAYA_USE_HIP)
+    const bool use_bgraph = bgraph_env && !m.bgraph_disabled;
+    const int graph_splits = use_bgraph ? kAttnSplits : max_splits;
+#else
+    const int graph_splits = max_splits;
+#endif
+    const auto emit_batch_body = [&](int n_splits) -> bool {
+        fill_batch_emb_kernel<<<dim3((E / 4 + 255) / 256, TB), 256, 0, s>>>(m.bx, m.bmask_d, m.bh, B, E);
+        for (int il = 0; il < m.n_layer; ++il) {
+            const auto& Ly = m.L[(size_t) il];
+            rms_rows_q8_1_kernel<<<TB, 256, 0, s>>>(m.bh, E, Ly.attn_norm, m.eps, E, m.bx, E, (BlkQ8_1*) m.bxq);
+            gf::MvJob jc = cols(job(Ly.attn_conv, m.bxq, m.bx, m.bcbuf), TB, m.q8(E), cd);
+            if (!gf::mv_wide(&jc, 1, s)) { err = "glm dflash: attn conv proj (batch)"; return false; }
+            const bool need_qkv_xf = xf_for(Ly.q.type, m.bxc) != nullptr || xf_for(Ly.k.type, m.bxc) != nullptr ||
+                                     xf_for(Ly.v.type, m.bxc) != nullptr;
+            conv_q8_1_batch_kernel<<<dim3(E / 256, TB), 256, 0, s>>>(
+                m.bx, m.bcbuf, cd, Ly.attn_base, E, m.taps, m.group, B, need_qkv_xf ? m.bxc : nullptr, (BlkQ8_1*) m.bxq);
+            gf::MvJob j3[3] = {cols(job(Ly.q, m.bxq, m.bxc, m.bq), TB, m.q8(E), qd),
+                               cols(job(Ly.k, m.bxq, m.bxc, m.bkb), TB, m.q8(E), kvd),
+                               cols(job(Ly.v, m.bxq, m.bxc, m.bvb), TB, m.q8(E), kvd)};
+            if (!gf::mv_wide(j3, 3, s)) { err = "glm dflash: q / k / v (batch)"; return false; }
+            qk_norm_rope_batch_kernel<<<dim3(m.n_head + m.n_kv, TB), kHeadDim / 2, 0, s>>>(
+                m.bq, m.n_head, Ly.q_norm, m.bkb, m.n_kv, Ly.k_norm, m.eps, B, m.rope_base, m.bmeta_d);
+            const size_t lay = (size_t) il * m.ring * kvd;
+            attn_split_batch_kernel<<<dim3(m.n_kv, n_splits, n_conv), 256, 0, s>>>(
+                m.bq, (size_t) B * qd, m.bkb, (size_t) B * kvd, m.bvb, lay, B, m.n_head, m.n_kv, m.ring, m.window, scale,
+                m.battn_part, part_stride, m.bmeta_d);
+            const bool need_o_xf = xf_for(Ly.o.type, m.ba) != nullptr;
+            attn_merge_batch_kernel<<<dim3(m.n_head, TB), kHeadDim, 0, s>>>(
+                m.battn_part, part_stride, B, m.n_head, m.n_kv, need_o_xf ? m.ba : nullptr, (BlkQ8_1*) m.baq, m.bmeta_d);
+            gf::MvJob jo = cols(job(Ly.o, m.baq, m.ba, m.bo), TB, m.q8(qd), E);
+            if (!gf::mv_wide(&jo, 1, s)) { err = "glm dflash: attn output (batch)"; return false; }
+            conv_add_batch_kernel<<<dim3(E / 256, TB), 256, 0, s>>>(
+                m.bo, m.bcbuf, cd, Ly.attn_base, E, m.taps, m.group, B, m.bh);
+
+            rms_rows_q8_1_kernel<<<TB, 256, 0, s>>>(m.bh, E, Ly.ffn_norm, m.eps, E, m.bx, E, (BlkQ8_1*) m.bxq);
+            gf::MvJob jf = cols(job(Ly.ffn_conv, m.bxq, m.bx, m.bcbuf), TB, m.q8(E), cd);
+            if (!gf::mv_wide(&jf, 1, s)) { err = "glm dflash: ffn conv proj (batch)"; return false; }
+            const bool need_gu_xf = xf_for(Ly.gate.type, m.bxc) != nullptr || xf_for(Ly.up.type, m.bxc) != nullptr;
+            conv_q8_1_batch_kernel<<<dim3(E / 256, TB), 256, 0, s>>>(
+                m.bx, m.bcbuf, cd, Ly.ffn_base, E, m.taps, m.group, B, need_gu_xf ? m.bxc : nullptr, (BlkQ8_1*) m.bxq);
+            gf::MvJob j2[2] = {cols(job(Ly.gate, m.bxq, m.bxc, m.bgt), TB, m.q8(E), m.n_ff),
+                               cols(job(Ly.up, m.bxq, m.bxc, m.bup), TB, m.q8(E), m.n_ff)};
+            if (!gf::mv_wide(j2, 2, s)) { err = "glm dflash: ffn gate / up (batch)"; return false; }
+            const bool need_dn_xf = xf_for(Ly.down.type, m.bact) != nullptr;
+            silu_mul_q8_1_kernel<<<(TB * m.n_ff) / 256, 256, 0, s>>>(
+                m.bgt, m.bup, need_dn_xf ? m.bact : nullptr, (BlkQ8_1*) m.bactq);
+            gf::MvJob jd = cols(job(Ly.down, m.bactq, m.bact, m.bo), TB, m.q8(m.n_ff), E);
+            if (!gf::mv_wide(&jd, 1, s)) { err = "glm dflash: ffn down (batch)"; return false; }
+            conv_add_batch_kernel<<<dim3(E / 256, TB), 256, 0, s>>>(
+                m.bo, m.bcbuf, cd, Ly.ffn_base, E, m.taps, m.group, B, m.bh);
+        }
+
+        rms_rows_skip0_q8_1_batch_kernel<<<TN, 256, 0, s>>>(
+            m.bh, n, B, m.out_norm, m.eps, E, m.bx, (BlkQ8_1*) m.bxq);
+        gf::MvJob jh_l = jh;
+        gf::MvJob jg = cols(job(m.sel_hidden, m.bxq, m.bx, m.bsg), TN, m.q8(E), m.rank);
+        if (!gf::mv_wide(&jh_l, 1, s) || !gf::mv_wide(&jg, 1, s)) {
+            err = "glm dflash: the head / selector gate (batch, head type " + std::to_string(head.type) + ")";
+            return false;
+        }
+        topk_part_kernel<<<dim3(kTopKSlices, TN), 256, (size_t) slice * sizeof(float), s>>>(
+            m.blogits, m.V, m.top_k, slice, m.bpart_id, m.bpart_lg, kTopKSlices, 0);
+        topk_merge_kernel<<<TN, 32, (size_t) kTopKSlices * m.top_k * (sizeof(float) + sizeof(int)), s>>>(
+            m.bpart_id, m.bpart_lg, m.top_k, m.bsel_id, m.bsel_lg);
+        walk_batch_kernel<<<n_conv, m.rank, 0, s>>>(
+            m.bsel_id, m.bsel_lg, m.bsg, m.top_k, m.rank, m.sel_prev, m.sel_next, m.sel_type, n, m.btok, m.bconf,
+            m.bmeta_d);
+        cudaMemcpyAsync(m.btok_h, m.btok, (size_t) TN * sizeof(int), cudaMemcpyDeviceToHost, s);
+        cudaMemcpyAsync(m.bconf_h, m.bconf, (size_t) TN * sizeof(float), cudaMemcpyDeviceToHost, s);
+        return true;
+    };
+
+#if !defined(MAYA_USE_HIP)
+    Impl::BatchDraftGraph* bg = nullptr;
+    if (use_bgraph) {
+        for (auto& g : m.bgraphs) {
+            if (g.n_conv == n_conv && g.B == B && g.max_splits == graph_splits && g.head_type == head.type &&
+                g.head_w == jh.w && g.s == s) {
+                bg = &g;
+                break;
+            }
+        }
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        if (bg == nullptr && m.bgraphs.size() < 128 && cudaStreamIsCapturing(s, &cs) == cudaSuccess &&
+            cs == cudaStreamCaptureStatusNone) {
+            if (head.type == maya::kernels::exl3::kTypeEXL3) maya::kernels::exl3::prepare(s);
+            Impl::BatchDraftGraph cand{};
+            cand.n_conv = n_conv;
+            cand.B = B;
+            cand.max_splits = graph_splits;
+            cand.head_type = head.type;
+            cand.head_w = jh.w;
+            cand.s = s;
+            if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+                cudaGetLastError();
+                m.bgraph_disabled = true;
+            } else {
+                const bool body_ok = emit_batch_body(graph_splits);
+                cudaGraph_t gr = nullptr;
+                const cudaError_t ee = cudaStreamEndCapture(s, &gr);
+                cudaGraphExec_t exec = nullptr;
+                const cudaError_t ie = (body_ok && ee == cudaSuccess && gr != nullptr)
+                                           ? cudaGraphInstantiate(&exec, gr, 0)
+                                           : cudaErrorInvalidValue;
+                if (gr != nullptr) cudaGraphDestroy(gr);
+                if (body_ok && ee == cudaSuccess && ie == cudaSuccess && exec != nullptr) {
+                    cand.exec = exec;
+                    m.bgraphs.push_back(cand);
+                    bg = &m.bgraphs.back();
+                    std::fprintf(stderr,
+                                 "glm dflash: captured batch CUDA graph (g=%d, B=%d, splits=%d, head_type=%d)\n",
+                                 n_conv, B, graph_splits, head.type);
+                } else {
+                    if (exec != nullptr) cudaGraphExecDestroy(exec);
+                    cudaGetLastError();
+                    m.bgraph_disabled = true;
+                }
+            }
+        }
+    }
+    if (bg != nullptr) {
+        cudaGraphLaunch(bg->exec, s);
+    } else {
+        if (!emit_batch_body(m.bgraph_disabled ? max_splits : graph_splits)) return false;
+    }
+#else
+    if (!emit_batch_body(graph_splits)) return false;
+#endif
     if (!ck(cudaStreamSynchronize(s), "draft batch", err)) return false;
     for (int c = 0; c < n_conv; ++c) {
         const int lim = std::min({n, nd[c], stride});
