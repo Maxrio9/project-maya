@@ -241,6 +241,85 @@ MlaAttnPath mla_attn_path() {
     return gb::mla_wmma2_default() ? MlaAttnPath::WMMA2 : MlaAttnPath::F16Q;
 }
 #endif
+#if !defined(MAYA_USE_HIP)
+__device__ __forceinline__ uint16_t f32_to_bf16_rn(float x) {
+    uint32_t u = __float_as_uint(x);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t) ((u >> 16) | 0x0040u);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t) (u >> 16);
+}
+__global__ void pack_heads_bf16_v4(const float* __restrict__ src, uint16_t* __restrict__ dst, int T, int H, int K) {
+    const int t = blockIdx.x, h = blockIdx.y;
+    const int k4_end = K >> 2;
+    const float4* sp = reinterpret_cast<const float4*>(src + ((int64_t) t * H + h) * K);
+    uint2* dp = reinterpret_cast<uint2*>(dst + ((int64_t) h * T + t) * K);
+    for (int k4 = threadIdx.x; k4 < k4_end; k4 += blockDim.x) {
+        const float4 v = sp[k4];
+        const uint32_t lo = (uint32_t) f32_to_bf16_rn(v.x) | ((uint32_t) f32_to_bf16_rn(v.y) << 16);
+        const uint32_t hi = (uint32_t) f32_to_bf16_rn(v.z) | ((uint32_t) f32_to_bf16_rn(v.w) << 16);
+        dp[k4] = make_uint2(lo, hi);
+    }
+}
+__global__ void pack_heads_bf16_scalar(const float* __restrict__ src, uint16_t* __restrict__ dst, int T, int H, int K) {
+    const int64_t n = (int64_t) T * H * K;
+    for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+        const int k = (int) (i % K);
+        const int64_t r = i / K;
+        const int t = (int) (r % T), h = (int) (r / T);
+        dst[i] = f32_to_bf16_rn(src[((int64_t) t * H + h) * K + k]);
+    }
+}
+inline void pack_heads_bf16(const float* src, uint16_t* dst, int T, int H, int K, cudaStream_t s) {
+    if (T <= 0 || H <= 0 || K <= 0) return;
+    if ((K & 3) == 0 && (((uintptr_t) src & 15u) == 0u) && (((uintptr_t) dst & 7u) == 0u)) {
+        const int nt = std::min(128, std::max(32, (((K >> 2) + 31) / 32) * 32));
+        pack_heads_bf16_v4<<<dim3((unsigned) T, (unsigned) H), nt, 0, s>>>(src, dst, T, H, K);
+    } else {
+        const int64_t n = (int64_t) T * H * K;
+        const int nb = (int) std::min<int64_t>(2048, (n + 255) / 256);
+        pack_heads_bf16_scalar<<<nb, 256, 0, s>>>(src, dst, T, H, K);
+    }
+}
+__global__ void f32_to_bf16_rows_v4(const float* __restrict__ src, int ldx, uint16_t* __restrict__ dst, int T, int K) {
+    const int t = blockIdx.x;
+    const int k4_end = K >> 2;
+    const float4* sp = reinterpret_cast<const float4*>(src + (int64_t) t * ldx);
+    uint2* dp = reinterpret_cast<uint2*>(dst + (int64_t) t * K);
+    for (int k4 = threadIdx.x; k4 < k4_end; k4 += blockDim.x) {
+        const float4 v = sp[k4];
+        const uint32_t lo = (uint32_t) f32_to_bf16_rn(v.x) | ((uint32_t) f32_to_bf16_rn(v.y) << 16);
+        const uint32_t hi = (uint32_t) f32_to_bf16_rn(v.z) | ((uint32_t) f32_to_bf16_rn(v.w) << 16);
+        dp[k4] = make_uint2(lo, hi);
+    }
+}
+__global__ void f32_to_bf16_rows_scalar(const float* __restrict__ src, int ldx, uint16_t* __restrict__ dst, int T, int K) {
+    const int64_t n = (int64_t) T * K;
+    for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+        const int t = (int) (i / K), k = (int) (i % K);
+        dst[i] = f32_to_bf16_rn(src[(int64_t) t * ldx + k]);
+    }
+}
+inline void f32_to_bf16_rows(const float* src, int ldx, uint16_t* dst, int T, int K, cudaStream_t s) {
+    if (T <= 0 || K <= 0) return;
+    if ((K & 3) == 0 && (ldx & 3) == 0 && (((uintptr_t) src & 15u) == 0u) && (((uintptr_t) dst & 7u) == 0u) &&
+        T <= 65535) {
+        const int nt = std::min(256, std::max(32, (((K >> 2) + 31) / 32) * 32));
+        f32_to_bf16_rows_v4<<<(unsigned) T, nt, 0, s>>>(src, ldx, dst, T, K);
+    } else {
+        const int64_t n = (int64_t) T * K;
+        const int nb = (int) std::min<int64_t>(2048, (n + 255) / 256);
+        f32_to_bf16_rows_scalar<<<nb, 256, 0, s>>>(src, ldx, dst, T, K);
+    }
+}
+inline bool prefill_bf16_tc_on() {
+    static const bool on = [] {
+        if (const char* v = getenv("MAYA_GLM_PREFILL_BF16_TC")) return std::atoi(v) != 0;
+        const char* tf = getenv("MAYA_GLM_SGEMM_TF32");
+        return tf != nullptr && std::atoi(tf) != 0;
+    }();
+    return on;
+}
+#endif
 // The Volta grouped-WMMA MoE products (MAYA_PF_WMMA, the same switch as the Qwen prompt path): the FP16
 // tensor-core grouped GEMM replaces MMQ's dp4a products for a layer whose gate/up and down are IQ formats the
 // kernel decodes (its gate/up tile is 256 values wide, so E must split into whole 256-value chunks; its down
@@ -481,6 +560,9 @@ struct X3Lane {
     int E = 0, nff = 0;
     float limit = 0.0f;               // the experts' swiglu clamp
     int T = 0;                        // the chunk's tokens (MAYA_GLM_EXL3_MMA_ROWS_SHORT; 0: unknown)
+    std::function<void(const char*)> mark;
+    const char* mma_tag = nullptr;
+    const char* blas_tag = nullptr;
 };
 // experts [i0, i1) of a set through the tensor-core kernels, in parts whose rows fit the window and w16's h
 void x3_run_mma(const X3Lane& L, const uint8_t* wbase, size_t stride, const int* d_bounds, const int* hb, int r0, int i0,
@@ -625,9 +707,13 @@ void x3_run_set(const X3Lane& L, const uint8_t* wbase, int n_exp, size_t stride,
             int j = i + 1;
             while (j < n_exp && hb[j + 1] - hb[j] <= mma_rows) ++j;
             x3_run_mma(L, wbase, stride, d_bounds, hb, r0, i, j);
+            if (L.mark && L.mma_tag) L.mark(L.mma_tag);
             i = j;
         } else {
-            if (rows > 0) x3_run_blas(L, wbase + (size_t) i * stride, hb[i], rows, r0);
+            if (rows > 0) {
+                x3_run_blas(L, wbase + (size_t) i * stride, hb[i], rows, r0);
+                if (L.mark && L.blas_tag) L.mark(L.blas_tag);
+            }
             ++i;
         }
     }
@@ -1180,6 +1266,14 @@ void Glm5Model::prefill_settle(double pinned_share) {
     S->pbuf_bytes = (size_t) S->NP * S->gstride;
     if (S->measured_per >= 0) S->borrow_bytes = pick.bytes;
     prefill_cap(pick.chunk, "--prefill auto at 85%");
+}
+
+static bool prefill_subprof_on() {
+    static const bool on = [] {
+        const char* v = getenv("MAYA_GLM_PREFILL_SUBPROF");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
 }
 
 static bool prefill_w16_cache_on() {
@@ -2241,9 +2335,21 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                      cudaGetErrorString(cudaGetLastError()));
     };
 
-    // Y[t][N] (row stride ldy) = alpha * X[t][K] (F32, row stride ldx) . W[N][K]^T, W BF16 (widened in slices)
+    // Y[t][N] (row stride ldy) = alpha * X[t][K] (F32, row stride ldx) . W[N][K]^T, W BF16 (widened in slices or BF16 TC)
     const auto sgemm_bf16 = [&](const uint16_t* W, int N, int Kd, const float* X, int ldx, float* Y, int ldy, int Tn,
                                 float alpha) {
+#if !defined(MAYA_USE_HIP)
+        if (prefill_bf16_tc_on() && Tn > 0 && (int64_t) Tn * Kd <= 2 * S->w32_elems && Tn <= N) {
+            uint16_t* xbf = (uint16_t*) S->w32;
+            f32_to_bf16_rows(X, ldx, xbf, Tn, Kd, s);
+            const cublasStatus_t st = cublasGemmEx(S->blas, CUBLAS_OP_T, CUBLAS_OP_N, N, Tn, Kd, &alpha, W,
+                                                   CUDA_R_16BF, Kd, xbf, CUDA_R_16BF, Kd, &zero, Y, CUDA_R_32F,
+                                                   ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            gemm_fail(st, "gemm bf16 tc", W, xbf, Y, N, Tn, Kd, Kd, Kd, ldy);
+            blas_ck(st, "gemm bf16 tc");
+            return;
+        }
+#endif
         const int rows = (int) std::max<int64_t>(1, std::min<int64_t>(N, S->w32_elems / Kd));
         for (int r0 = 0; r0 < N; r0 += rows) {
             const int n = std::min(rows, N - r0);
@@ -2275,6 +2381,22 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             gemm_fail(st, "sgemm", S->w32, X, Y + r0, n, Tn, Kd, Kd, ldx, ldy);
             blas_ck(st, "sgemm");
         }
+    };
+    const auto sgemm_bf16_x16 = [&](const uint16_t* W, int N, int Kd, const float* xs, const uint16_t* x16, int ldx,
+                                    float* Y, int ldy, int Tn, float alpha) {
+#if !defined(MAYA_USE_HIP)
+        if (prefill_bf16_tc_on() && Tn > 0 && (int64_t) N * Kd <= 2 * S->w32_elems) {
+            uint16_t* w16 = (uint16_t*) S->w32;
+            gb::bf16_to_f16(W, w16, (int64_t) N * Kd, s);
+            const cublasStatus_t st = cublasGemmEx(S->blas, CUBLAS_OP_T, CUBLAS_OP_N, N, Tn, Kd, &alpha, w16,
+                                                   CUDA_R_16F, Kd, x16, CUDA_R_16F, ldx, &zero, Y, CUDA_R_32F,
+                                                   ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            gemm_fail(st, "gemm bf16_w x16", w16, x16, Y, N, Tn, Kd, Kd, ldx, ldy);
+            blas_ck(st, "gemm bf16_w x16");
+            return;
+        }
+#endif
+        sgemm_bf16(W, N, Kd, xs, ldx, Y, ldy, Tn, alpha);
     };
     // Y[t][N] = X16[t][K] . W16[N][K]^T with pre-decoded FP16 weight W16 (for KDA Q/K reuse across sub-batches)
     const auto hgemm_f16_pre = [&](const uint16_t* W16, int N, int Kd, const uint16_t* X16, int ldx, float* Y, int ldy,
@@ -3070,6 +3192,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             const int dKs[5] = {E, E, g.q_lora, g.q_lora, g.n_head * g.v_head};
             pre_cache_exl3(dws, dNs, dKs, 5, dsa_pre, dsa_scratch, dsa_scratch_elems);
         }
+        const bool subprof = prefill_subprof_on();
         for (int t0 = 0; t0 < T; t0 += S->sub) {
             const int tn = std::min(S->sub, T - t0);
             const float* xs = S->x + (size_t) t0 * E;
@@ -3081,14 +3204,17 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 hgemm_cached(kda_pre[0], Ly.q, DI, E, x16, E, B.proj[0], DI, tn, kda_scratch, kda_scratch_elems);
                 hgemm_cached(kda_pre[1], Ly.k, DI, E, x16, E, B.proj[1], DI, tn, kda_scratch, kda_scratch_elems);
                 hgemm_cached(kda_pre[2], Ly.v, DI, E, x16, E, B.proj[2], DI, tn, kda_scratch, kda_scratch_elems);
-                sgemm_bf16(Ly.f_a, HD, E, xs, E, B.fa, HD, tn, 1.0f);
-                sgemm_bf16(Ly.g_a, HD, E, xs, E, B.ga, HD, tn, 1.0f);
-                sgemm_bf16(Ly.beta, g.n_head, E, xs, E, B.beta, g.n_head, tn, 1.0f);
+                if (subprof) S->mark("kda_qkv", s);
+                sgemm_bf16_x16(Ly.f_a, HD, E, xs, x16, E, B.fa, HD, tn, 1.0f);
+                sgemm_bf16_x16(Ly.g_a, HD, E, xs, x16, E, B.ga, HD, tn, 1.0f);
+                sgemm_bf16_x16(Ly.beta, g.n_head, E, xs, x16, E, B.beta, g.n_head, tn, 1.0f);
+                if (subprof) S->mark("kda_ab", s);
                 const float* pr[3] = {B.proj[0], B.proj[1], B.proj[2]};
                 float* cv[3] = {B.conv[0], B.conv[1], B.conv[2]};
                 float* cst = state_ + kda_conv_[(size_t) il];
                 gb::kda_conv(pr, Ly.conv, cst, cv, tn, DI, g.d_conv, s);
                 gb::kda_conv_state(pr, cst, tn, DI, g.d_conv, s);
+                if (subprof) S->mark("kda_conv", s);
                 sgemm_bf16(Ly.f_b, DI, HD, B.fa, HD, B.g1, DI, tn, 1.0f);
                 sgemm_bf16(Ly.g_b, DI, HD, B.ga, HD, B.g2, DI, tn, 1.0f);
                 S->mark("kda_proj", s);
@@ -3157,9 +3283,9 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 const float prescale = 1.0f / std::sqrt((float) (g.idx_key * g.idx_heads));
                 hgemm_cached(dsa_pre[0], Ly.q_a, g.q_lora, E, x16, E, B.qr_raw, g.q_lora, tn, dsa_scratch, dsa_scratch_elems);
                 hgemm_cached(dsa_pre[1], Ly.kv_a, g.kv_lora, E, x16, E, B.kv_raw, g.kv_lora, tn, dsa_scratch, dsa_scratch_elems);
-                sgemm_bf16(Ly.idx_k, g.idx_key, E, xs, E, B.ik_raw, g.idx_key, tn, 1.0f);
-                sgemm_bf16(Ly.idx_gate, g.idx_key, E, xs, E, B.ig_raw, g.idx_key, tn, 1.0f);
-                sgemm_bf16(Ly.idx_proj, g.idx_heads, E, xs, E, B.iw, g.idx_heads, tn, prescale);
+                sgemm_bf16_x16(Ly.idx_k, g.idx_key, E, xs, x16, E, B.ik_raw, g.idx_key, tn, 1.0f);
+                sgemm_bf16_x16(Ly.idx_gate, g.idx_key, E, xs, x16, E, B.ig_raw, g.idx_key, tn, 1.0f);
+                sgemm_bf16_x16(Ly.idx_proj, g.idx_heads, E, xs, x16, E, B.iw, g.idx_heads, tn, prescale);
                 gb::DsaPrepArgs d;
                 d.qr_raw = B.qr_raw;
                 d.q_a_norm = Ly.q_a_norm;
@@ -3237,6 +3363,19 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                             "q_abs f16");
                 } else
 #endif
+#if !defined(MAYA_USE_HIP)
+                if (prefill_bf16_tc_on() && (int64_t) g.qk_nope <= 2 * (int64_t) g.v_head) {
+                    uint16_t* const hp_q = (uint16_t*) B.attn;
+                    pack_heads_bf16(B.q, hp_q, tn, g.n_head, g.qk_nope, s);
+                    blas_ck(cublasGemmStridedBatchedEx(
+                                S->blas, CUBLAS_OP_T, CUBLAS_OP_N, g.kv_lora, tn, g.qk_nope, &one, Ly.k_b,
+                                CUDA_R_16BF, g.qk_nope, (long long) g.kv_lora * g.qk_nope, hp_q, CUDA_R_16BF,
+                                g.qk_nope, (long long) tn * g.qk_nope, &zero, B.q_abs, CUDA_R_32F,
+                                g.n_head * g.kv_lora, g.kv_lora, g.n_head, CUBLAS_COMPUTE_32F,
+                                CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                            "q_abs bf16");
+                } else
+#endif
                 {
                 gb::bf16_to_f32(Ly.k_b, S->w32, (int64_t) g.n_head * g.kv_lora * g.qk_nope, s);
                 blas_ck(cublasSgemmStridedBatched(S->blas, CUBLAS_OP_T, CUBLAS_OP_N, g.kv_lora, tn, g.qk_nope, &one,
@@ -3273,6 +3412,19 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                             "mla out f16");
                 } else
 #endif
+#if !defined(MAYA_USE_HIP)
+                if (prefill_bf16_tc_on()) {
+                    uint16_t* const hp_c = (uint16_t*) B.q_abs;
+                    pack_heads_bf16(B.ctx, hp_c, tn, g.n_head, g.kv_lora, s);
+                    blas_ck(cublasGemmStridedBatchedEx(
+                                S->blas, CUBLAS_OP_T, CUBLAS_OP_N, g.v_head, tn, g.kv_lora, &one, Ly.v_b,
+                                CUDA_R_16BF, g.kv_lora, (long long) g.v_head * g.kv_lora, hp_c, CUDA_R_16BF,
+                                g.kv_lora, (long long) tn * g.kv_lora, &zero, B.attn, CUDA_R_32F,
+                                g.n_head * g.v_head, g.v_head, g.n_head, CUBLAS_COMPUTE_32F,
+                                CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                            "mla out bf16");
+                } else
+#endif
                 {
                 gb::bf16_to_f32(Ly.v_b, S->w32, (int64_t) g.n_head * g.v_head * g.kv_lora, s);
                 blas_ck(cublasSgemmStridedBatched(S->blas, CUBLAS_OP_T, CUBLAS_OP_N, g.v_head, tn, g.kv_lora, &one,
@@ -3293,6 +3445,8 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                     dump_row("dsa_iq-" + Ls, B.iq, g.idx_heads * g.idx_key, tn - 1);
 #if defined(MAYA_USE_HIP)
                     if (!f16)   // with the FP16 products q_abs holds FP16 / the packed context
+#else
+                    if (!prefill_bf16_tc_on())
 #endif
                     dump_row("pf_qabs-" + Ls, B.q_abs, g.n_head * g.kv_lora, tn - 1);
                     dump_row("pf_ctx-" + Ls, B.ctx, g.n_head * g.kv_lora, tn - 1);
@@ -4359,7 +4513,14 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             std::fprintf(stderr, "glm prefill light check layer %d: %d experts, %d rows, rel L2 %.3e, worst row %.3e\n", il,
                          n_light, nl_rows, std::sqrt(num / std::max(1e-30, den)), worst);
         }
+        const bool subprof = prefill_subprof_on();
+        if (subprof && S->prof) {
+            x3l.mark = [&](const char* tag) { S->mark(tag, s); };
+            x3l.mma_tag = "moe_res_mma";
+            x3l.blas_tag = "moe_res_blas";
+        }
         run_any(P.base, P.n_main, P.stride, M.bounds + b_res, S->h_bounds + b_res, 0);
+        x3l.mark = nullptr;
         (void) max_res;
         S->rows_resident += (uint64_t) rows_res;
         if (S->stages) {
@@ -4370,7 +4531,14 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         if (S->pre_layer == il) {
             if (rows_pre > 0) {
                 cudaStreamWaitEvent(s, S->ev_pready, 0);
+                if (subprof && S->prof) {
+                    S->mark("moe_pre_wait", s);
+                    x3l.mark = [&](const char* tag) { S->mark(tag, s); };
+                    x3l.mma_tag = "moe_pre_mma";
+                    x3l.blas_tag = "moe_pre_blas";
+                }
                 run_any(S->pbuf, (int) S->pre_e.size(), P.stride, M.bounds + b_pre, S->h_bounds + b_pre, rows_res);
+                x3l.mark = nullptr;
                 S->pre_rows += (uint64_t) rows_pre;
             }
             cudaEventRecord(S->ev_pfree, s);   // (the next layer's prestage overwrites pbuf after this)

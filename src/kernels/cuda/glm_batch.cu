@@ -419,6 +419,52 @@ __global__ void __launch_bounds__(256) kda_conv_kernel(Ptr3 proj, Ptr3 w, const 
     }
 }
 
+constexpr int kConvRun4 = 32;
+template <int HIST>
+__global__ void __launch_bounds__(256) kda_conv_kernel_v4(Ptr3 proj, Ptr3 w, const float* __restrict__ conv_state,
+                                                          WPtr3 out, int T, int DI) {
+    const int c4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int c = c4 * 4;
+    if (c + 3 >= DI) return;
+    const int role = blockIdx.z, t0 = blockIdx.y * kConvRun4, t1 = min(T, t0 + kConvRun4);
+    const float* in = proj.p[role];
+    const float* st = conv_state + (size_t) role * DI * HIST;
+    const float* wc = w.p[role];
+    float wr[4][HIST + 1], win[4][HIST > 0 ? HIST : 1];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const float* wck = wc + (size_t) (HIST + 1) * (c + k);
+        const float* stk = st + (size_t) HIST * (c + k);
+#pragma unroll
+        for (int j = 0; j <= HIST; ++j) wr[k][j] = wck[j];
+#pragma unroll
+        for (int j = 0; j < HIST; ++j) {
+            const int tt = t0 - HIST + j;
+            win[k][j] = tt >= 0 ? in[(size_t) tt * DI + c + k] : stk[HIST + tt];
+        }
+    }
+    const float4* in4 = reinterpret_cast<const float4*>(in);
+    float4* out4 = reinterpret_cast<float4*>(out.p[role]);
+    const int stride4 = DI >> 2;
+    for (int t = t0; t < t1; ++t) {
+        const float4 cur = in4[(size_t) t * stride4 + c4];
+        const float cv[4] = {cur.x, cur.y, cur.z, cur.w};
+        float res[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float acc = 0.0f;
+#pragma unroll
+            for (int tap = 0; tap < HIST; ++tap) acc += wr[k][tap] * win[k][tap];
+            acc += wr[k][HIST] * cv[k];
+            res[k] = acc / (1.0f + __expf(-acc));
+#pragma unroll
+            for (int j = 0; j + 1 < HIST; ++j) win[k][j] = win[k][j + 1];
+            if constexpr (HIST > 0) win[k][HIST - 1] = cv[k];
+        }
+        out4[(size_t) t * stride4 + c4] = make_float4(res[0], res[1], res[2], res[3]);
+    }
+}
+
 __global__ void kda_conv_state_kernel(Ptr3 proj, float* __restrict__ conv_state, int T, int DI, int dconv) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= 3 * DI) return;
@@ -3169,8 +3215,29 @@ void hc_finish(const HcFinishArgs& a, cudaStream_t s) {
 void kda_conv(const float* const proj[3], const float* const conv_w[3], const float* conv_state, float* const out[3],
               int T, int d_inner, int d_conv, cudaStream_t s) {
     if (T <= 0) return;
+    static const bool conv_v4_on = [] {
+        const char* v = std::getenv("MAYA_GLM_KDA_CONV_V4");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
     Ptr3 p{{proj[0], proj[1], proj[2]}}, w{{conv_w[0], conv_w[1], conv_w[2]}};
     WPtr3 o{{out[0], out[1], out[2]}};
+    const uintptr_t align = (uintptr_t) proj[0] | (uintptr_t) proj[1] | (uintptr_t) proj[2] |
+                            (uintptr_t) out[0] | (uintptr_t) out[1] | (uintptr_t) out[2];
+    if (conv_v4_on && (d_inner & 3) == 0 && (align & 15u) == 0u && d_conv >= 1 && d_conv <= 8) {
+        const dim3 grid(nblk(d_inner >> 2), (unsigned) ((T + kConvRun4 - 1) / kConvRun4), 3);
+        switch (d_conv - 1) {
+            case 0: kda_conv_kernel_v4<0><<<grid, 256, 0, s>>>(p, w, conv_state, o, T, d_inner); break;
+            case 1: kda_conv_kernel_v4<1><<<grid, 256, 0, s>>>(p, w, conv_state, o, T, d_inner); break;
+            case 2: kda_conv_kernel_v4<2><<<grid, 256, 0, s>>>(p, w, conv_state, o, T, d_inner); break;
+            case 3: kda_conv_kernel_v4<3><<<grid, 256, 0, s>>>(p, w, conv_state, o, T, d_inner); break;
+            case 4: kda_conv_kernel_v4<4><<<grid, 256, 0, s>>>(p, w, conv_state, o, T, d_inner); break;
+            case 5: kda_conv_kernel_v4<5><<<grid, 256, 0, s>>>(p, w, conv_state, o, T, d_inner); break;
+            case 6: kda_conv_kernel_v4<6><<<grid, 256, 0, s>>>(p, w, conv_state, o, T, d_inner); break;
+            case 7: kda_conv_kernel_v4<7><<<grid, 256, 0, s>>>(p, w, conv_state, o, T, d_inner); break;
+        }
+        check("kda_conv");
+        return;
+    }
     const dim3 grid(nblk(d_inner), (unsigned) ((T + kConvRun - 1) / kConvRun), 3);
     switch (d_conv - 1) {
         case 0: kda_conv_kernel<0><<<grid, 256, 0, s>>>(p, w, conv_state, o, T, d_inner); break;
