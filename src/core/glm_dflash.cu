@@ -864,6 +864,16 @@ struct GlmDflash::Impl {
         __half *Kr = nullptr, *Vr = nullptr;
         long long* kv_pos = nullptr;
         std::vector<int64_t> kv_pos_h;
+        int* tok_h = nullptr;
+        float* conf_h = nullptr;
+        float* emb_h = nullptr;
+        cudaEvent_t emb_ev = nullptr;
+        DraftDyn* dyn_d = nullptr;
+        DraftDyn* dyn_h = nullptr;
+        bool dyn_d_owned = false;
+        cudaStream_t pend_s = nullptr;
+        int pend_n = 0;
+        float pend_p_min = 0.0f;
     };
     std::vector<KvSlot> slots;
     int cur_slot = 0;
@@ -901,6 +911,7 @@ struct GlmDflash::Impl {
     cudaEvent_t emb_ev = nullptr;      // ... their last copy to the device
     DraftDyn* dyn_d = nullptr;         // dynamic per-round scalars (n_past, anchor, per_split, splits)
     DraftDyn* dyn_h = nullptr;         // pinned mirror updated alongside emb_h under emb_ev
+    bool dyn_d_owned = false;
 #if !defined(MAYA_USE_HIP)
     struct DraftGraph {
         int B = 0, head_type = 0, head_mma = 0;
@@ -955,21 +966,23 @@ GlmDflash::~GlmDflash() {
     cudaSetDevice(d_->dev);
     if (d_->arena) cudaFree(d_->arena);
     if (d_->buf) cudaFree(d_->buf);
-    if (d_->Kr) cudaFree(d_->Kr);
-    if (d_->Vr) cudaFree(d_->Vr);
-    if (d_->kv_pos) cudaFree(d_->kv_pos);
+    const auto free_slot = [](auto& sl) {
+        if (sl.Kr) cudaFree(sl.Kr);
+        if (sl.Vr) cudaFree(sl.Vr);
+        if (sl.kv_pos) cudaFree(sl.kv_pos);
+        if (sl.dyn_d_owned && sl.dyn_d) cudaFree(sl.dyn_d);
+        if (sl.tok_h) cudaFreeHost(sl.tok_h);
+        if (sl.conf_h) cudaFreeHost(sl.conf_h);
+        if (sl.emb_h) cudaFreeHost(sl.emb_h);
+        if (sl.dyn_h) cudaFreeHost(sl.dyn_h);
+        if (sl.emb_ev) cudaEventDestroy(sl.emb_ev);
+    };
+    free_slot(*d_);
     for (int i = 0; i < (int) d_->slots.size(); ++i) {
         if (i == d_->cur_slot) continue;
-        if (d_->slots[(size_t) i].Kr) cudaFree(d_->slots[(size_t) i].Kr);
-        if (d_->slots[(size_t) i].Vr) cudaFree(d_->slots[(size_t) i].Vr);
-        if (d_->slots[(size_t) i].kv_pos) cudaFree(d_->slots[(size_t) i].kv_pos);
+        free_slot(d_->slots[(size_t) i]);
     }
     if (d_->stage) { if (dflash_gpu_stage()) cudaFree(d_->stage); else cudaFreeHost(d_->stage); }
-    if (d_->tok_h) cudaFreeHost(d_->tok_h);
-    if (d_->conf_h) cudaFreeHost(d_->conf_h);
-    if (d_->emb_h) cudaFreeHost(d_->emb_h);
-    if (d_->dyn_h) cudaFreeHost(d_->dyn_h);
-    if (d_->emb_ev) cudaEventDestroy(d_->emb_ev);
 #if !defined(MAYA_USE_HIP)
     for (auto& g : d_->graphs)
         for (cudaGraphExec_t e : g.exec)
@@ -1030,15 +1043,23 @@ bool GlmDflash::ensure_slots(int n_slots, std::string& err) {
     const size_t pos_bytes = (size_t) m.ring * sizeof(long long);
     const int old_n = (int) m.slots.size();
     m.slots.resize((size_t) n_slots);
+    const size_t B = (size_t) m.block;
     for (int i = old_n; i < n_slots; ++i) {
         auto& sl = m.slots[(size_t) i];
         if (!ck(cudaMalloc((void**) &sl.Kr, kv_bytes), "multi-slot Kr", err) ||
             !ck(cudaMalloc((void**) &sl.Vr, kv_bytes), "multi-slot Vr", err) ||
             !ck(cudaMalloc((void**) &sl.kv_pos, pos_bytes), "multi-slot kv_pos", err) ||
-            !ck(cudaMemset(sl.kv_pos, 0xff, pos_bytes), "multi-slot kv_pos reset", err)) {
+            !ck(cudaMemset(sl.kv_pos, 0xff, pos_bytes), "multi-slot kv_pos reset", err) ||
+            !ck(cudaMalloc((void**) &sl.dyn_d, sizeof(DraftDyn)), "multi-slot dyn_d", err) ||
+            !ck(cudaHostAlloc((void**) &sl.tok_h, B * sizeof(int), cudaHostAllocPortable), "multi-slot tok_h", err) ||
+            !ck(cudaHostAlloc((void**) &sl.conf_h, B * sizeof(float), cudaHostAllocPortable), "multi-slot conf_h", err) ||
+            !ck(cudaHostAlloc((void**) &sl.emb_h, B * (size_t) m.E * sizeof(float), cudaHostAllocPortable), "multi-slot emb_h", err) ||
+            !ck(cudaHostAlloc((void**) &sl.dyn_h, sizeof(DraftDyn), cudaHostAllocPortable), "multi-slot dyn_h", err) ||
+            !ck(cudaEventCreateWithFlags(&sl.emb_ev, cudaEventDisableTiming), "multi-slot emb_ev", err)) {
             cudaSetDevice(cur);
             return false;
         }
+        sl.dyn_d_owned = true;
         sl.kv_pos_h.assign((size_t) m.ring, -1);
     }
     cudaSetDevice(cur);
@@ -1059,18 +1080,23 @@ void GlmDflash::select_slot(int slot) {
         m.inj_pending = false;
     }
     auto& old_sl = m.slots[(size_t) m.cur_slot];
-    old_sl.Kr = m.Kr;
-    old_sl.Vr = m.Vr;
-    old_sl.kv_pos = m.kv_pos;
+    old_sl.Kr = m.Kr;               old_sl.Vr = m.Vr;               old_sl.kv_pos = m.kv_pos;
     old_sl.kv_pos_h.swap(m.kv_pos_h);
+    old_sl.tok_h = m.tok_h;         old_sl.conf_h = m.conf_h;       old_sl.emb_h = m.emb_h;
+    old_sl.emb_ev = m.emb_ev;       old_sl.dyn_d = m.dyn_d;         old_sl.dyn_h = m.dyn_h;
+    old_sl.dyn_d_owned = m.dyn_d_owned;
+    old_sl.pend_s = m.pend_s;       old_sl.pend_n = m.pend_n;       old_sl.pend_p_min = m.pend_p_min;
     auto& new_sl = m.slots[(size_t) slot];
-    m.Kr = new_sl.Kr;
-    m.Vr = new_sl.Vr;
-    m.kv_pos = new_sl.kv_pos;
+    m.Kr = new_sl.Kr;               m.Vr = new_sl.Vr;               m.kv_pos = new_sl.kv_pos;
     m.kv_pos_h.swap(new_sl.kv_pos_h);
-    new_sl.Kr = nullptr;
-    new_sl.Vr = nullptr;
-    new_sl.kv_pos = nullptr;
+    m.tok_h = new_sl.tok_h;         m.conf_h = new_sl.conf_h;       m.emb_h = new_sl.emb_h;
+    m.emb_ev = new_sl.emb_ev;       m.dyn_d = new_sl.dyn_d;         m.dyn_h = new_sl.dyn_h;
+    m.dyn_d_owned = new_sl.dyn_d_owned;
+    m.pend_s = new_sl.pend_s;       m.pend_n = new_sl.pend_n;       m.pend_p_min = new_sl.pend_p_min;
+    new_sl.Kr = nullptr;            new_sl.Vr = nullptr;            new_sl.kv_pos = nullptr;
+    new_sl.tok_h = nullptr;         new_sl.conf_h = nullptr;        new_sl.emb_h = nullptr;
+    new_sl.emb_ev = nullptr;        new_sl.dyn_d = nullptr;         new_sl.dyn_h = nullptr;
+    new_sl.dyn_d_owned = false;     new_sl.pend_s = nullptr;        new_sl.pend_n = 0;
     m.cur_slot = slot;
 }
 
@@ -1427,6 +1453,21 @@ void GlmDflash::reset(int64_t from) {
     // ordered after the legacy one
     cudaDeviceSynchronize();
     cudaSetDevice(cur);
+}
+
+void GlmDflash::reset_async(int64_t from, cudaStream_t s) {
+    if (from > 0) {
+        reset(from);
+        return;
+    }
+    Impl& m = *d_;
+    {
+        std::lock_guard<std::mutex> lk(m.mu);
+        for (size_t i = 0; i < m.st_pos.size(); ++i)
+            if (m.st_pos[i] >= 0) { m.st_pos[i] = -1; m.st_mask[i] = 0u; }
+    }
+    std::fill(m.kv_pos_h.begin(), m.kv_pos_h.end(), (int64_t) -1);
+    cudaMemsetAsync(m.kv_pos, 0xff, (size_t) m.ring * sizeof(long long), s);
 }
 
 // The float rows a GEMV of these weights reads besides the q8_1 ones: F32 / BF16 weights read the floats (gf::MvJob's
@@ -1793,7 +1834,7 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
             }
         }
         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-        if (dg == nullptr && m.graphs.size() < 64 && cudaStreamIsCapturing(s, &cs) == cudaSuccess &&
+        if (dg == nullptr && m.graphs.size() < 256 && cudaStreamIsCapturing(s, &cs) == cudaSuccess &&
             cs == cudaStreamCaptureStatusNone) {
             Impl::DraftGraph cand{};
             cand.B = B;
@@ -2031,14 +2072,21 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
     m.pend_p_min = p_min;
     return true;
 }
+bool GlmDflash::draft_head_timed() const { return d_->head_timed; }
+
 bool GlmDflash::draft_finish(std::vector<int32_t>& out, std::string& err, std::vector<float>* conf, int n_min,
                              float p_cum) {
+    return draft_collect(out, err, true, conf, n_min, p_cum);
+}
+
+bool GlmDflash::draft_collect(std::vector<int32_t>& out, std::string& err, bool sync, std::vector<float>* conf,
+                              int n_min, float p_cum) {
     Impl& m = *d_;
     out.clear();
     const int n = m.pend_n;
     m.pend_n = 0;
     if (n <= 0) return true;
-    if (!ck(cudaStreamSynchronize(m.pend_s), "draft", err)) return false;
+    if (sync && !ck(cudaStreamSynchronize(m.pend_s), "draft", err)) return false;
     if (m.head_timed) {
         m.head_timed = false;
         float ms = 0.0f;

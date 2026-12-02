@@ -1284,6 +1284,8 @@ bool Glm5Model::mtpw_dflash_inject_and_draft(const int* seqs, const int* counts,
     cudaStream_t s = fast_->cs;
     for (int i = 0; i < n * stride; ++i) out[i] = -1;
     std::vector<int32_t> tmp;
+    bool pending[gf::kMaxMvNt] = {};
+    bool any_pending = false;
     for (int c = 0, row = 0; c < n; row += counts[c], ++c) {
         const int sq = seqs[c];
         spec_steps_ += (uint64_t) (counts[c] - 1);
@@ -1291,17 +1293,36 @@ bool Glm5Model::mtpw_dflash_inject_and_draft(const int* seqs, const int* counts,
         D.select_slot(sq);
         const int64_t p0 = M->p0[(size_t) sq];
         if (!valid[c]) {
-            // Re-seed this slot cleanly from newly decoded rows so conversations returning from c>4 or snapshot load
-            // resume DFlash drafting immediately on the next step without stale foreign KV entries.
-            D.reset(0);
+            // Re-seed this slot cleanly from newly decoded rows without blocking the device.
+            D.reset_async(0, s);
         }
         if (keep[c] > 0) {
             if (!D.inject_feat(M->df_cap + (size_t) row * (size_t) K * E, p0, keep[c], s, err)) return false;
         }
         if (nd[c] > 0) {
-            tmp.clear();
-            if (!D.draft(last[c], p0 + keep[c], D.block() - 1, pm, head, pack_emb_src_, pack_emb_type_, s, tmp, err))
+            if (!D.draft_start(last[c], p0 + keep[c], D.block() - 1, pm, head, pack_emb_src_, pack_emb_type_, s, err))
                 return false;
+            if (D.draft_head_timed()) {
+                tmp.clear();
+                if (!D.draft_collect(tmp, err, true)) return false;
+                const int take = std::min({(int) tmp.size(), nd[c], stride});
+                for (int j = 0; j < take; ++j) out[(size_t) c * stride + (size_t) j] = tmp[(size_t) j];
+            } else {
+                pending[c] = true;
+                any_pending = true;
+            }
+        }
+    }
+    if (any_pending) {
+        if (cudaStreamSynchronize(s) != cudaSuccess) {
+            err = "glm multi dflash: draft sync failed";
+            return false;
+        }
+        for (int c = 0; c < n; ++c) {
+            if (!pending[c]) continue;
+            D.select_slot(seqs[c]);
+            tmp.clear();
+            if (!D.draft_collect(tmp, err, false)) return false;
             const int take = std::min({(int) tmp.size(), nd[c], stride});
             for (int j = 0; j < take; ++j) out[(size_t) c * stride + (size_t) j] = tmp[(size_t) j];
         }

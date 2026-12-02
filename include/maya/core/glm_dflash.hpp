@@ -91,6 +91,9 @@ public:
     //  confidences up to it is at least p_cum)
     bool draft_finish(std::vector<int32_t>& out, std::string& err, std::vector<float>* conf = nullptr, int n_min = 0,
                       float p_cum = 0.0f);
+    bool draft_collect(std::vector<int32_t>& out, std::string& err, bool sync, std::vector<float>* conf = nullptr,
+                       int n_min = 0, float p_cum = 0.0f);
+    bool draft_head_timed() const;
     /// The target's head split for the drafts' head (Glm5Model::head_split_link): its columns [0, c0) here (`lo`) and
     /// [c0, vocab) on device `hdev` (`hi`, on its stream `hs`) at once, each side its own slices' top-k candidates,
     /// the helper's copied in for the merge.  On the helper: `hx` (rows x n_embd floats), `hlg` (rows x (vocab - c0)
@@ -101,6 +104,7 @@ public:
     /// Forget every cached position at or past `from` (0: a new sequence, or a state loaded from elsewhere; else the
     /// sequence went back to `from` and the positions after it will hold other tokens).
     void reset(int64_t from = 0);
+    void reset_async(int64_t from, cudaStream_t s);
     /// The last draft's mask rows (tests): their final normed hidden states (n x hidden), their candidates and logits
     /// (n x top_k), the walk's picks and confidences (n).
     bool last_rows(int n, std::vector<float>& hidden, std::vector<int>& cand, std::vector<float>& logit,
