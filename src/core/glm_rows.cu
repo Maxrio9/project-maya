@@ -995,7 +995,7 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err, bool early_sh)
     }();
     static const int pcie_promo_only_env = [] {
         const char* v = getenv("MAYA_GLM_ROWS_PCIE_PROMO_ONLY");
-        return v != nullptr ? std::atoi(v) : 0;
+        return v != nullptr ? std::atoi(v) : 1;
     }();
     static const int pcie_scratch_min_freq_env = [] {
         const char* v = getenv("MAYA_GLM_ROWS_PCIE_SCRATCH_MIN_FREQ");
