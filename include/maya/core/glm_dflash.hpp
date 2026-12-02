@@ -67,6 +67,10 @@ public:
     /// Inject `n` consecutive positions [p0, p0 + n) directly from contiguous device features [n][K][E] into the
     /// currently selected slot's KV ring on stream `s` (used by multi-slot batched verification).
     bool inject_feat(const float* feat_dev, int64_t p0, int n, cudaStream_t s, std::string& err);
+    /// Batched feature injection for multiple slots (total sum(ns) in chunks of <= 64 rows): runs fc + enc_norm +
+    /// per-layer K/V projections once across all kept rows and scatters into each slot's KV ring.
+    bool inject_feat_batch(const int* slots, const float* const* feat_devs, const int64_t* p0s, const int* ns,
+                           int n_conv, cudaStream_t s, std::string& err);
 
     /// The pinned staging the trunk's passes copy their captured rows into: n_embd floats for target layer k of
     /// position p.  staged(p, k) records that the copy was queued (any thread).

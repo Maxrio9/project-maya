@@ -173,6 +173,13 @@ struct BatchSlotMeta {
     int pad;
 };
 
+struct InjRowMeta {
+    __half* Kr;
+    __half* Vr;
+    long long* kv_pos;
+    int64_t pos;
+};
+
 // ---- the trunk side: a pass's rows -> the mean of their hc streams (the drafter's feature of that layer)
 __global__ void hc_mean_kernel(const float* __restrict__ R, int hc, int E, float* __restrict__ out) {
     const int t = blockIdx.x;
@@ -260,6 +267,23 @@ __global__ void head_norm_rope_kernel(float* __restrict__ v, int n_heads, const 
     const float r = rsqrtf(block_sum(x0 * x0 + x1 * x1, red) / (float) kHeadDim + eps);
     const float a = x0 * r * w[j], b = x1 * r * w[j + kHeadDim / 2];
     const float theta = (float) (pos0 + row) * powf(theta_base, -2.0f * (float) j / (float) kHeadDim);
+    float sn, cs;
+    sincosf(theta, &sn, &cs);
+    p[j] = a * cs - b * sn;
+    p[j + kHeadDim / 2] = a * sn + b * cs;
+}
+
+// batched head_norm_rope using per-row position from InjRowMeta: grid (n_kv, m_n), kHeadDim / 2 threads
+__global__ void head_norm_rope_inj_batch_kernel(float* __restrict__ v, int n_heads, const float* __restrict__ w,
+                                                float eps, float theta_base,
+                                                const InjRowMeta* __restrict__ meta) {
+    __shared__ float red[32];
+    const int h = blockIdx.x, row = blockIdx.y, j = threadIdx.x;
+    float* p = v + ((size_t) row * n_heads + h) * kHeadDim;
+    const float x0 = p[j], x1 = p[j + kHeadDim / 2];
+    const float r = rsqrtf(block_sum(x0 * x0 + x1 * x1, red) / (float) kHeadDim + eps);
+    const float a = x0 * r * w[j], b = x1 * r * w[j + kHeadDim / 2];
+    const float theta = (float) meta[row].pos * powf(theta_base, -2.0f * (float) j / (float) kHeadDim);
     float sn, cs;
     sincosf(theta, &sn, &cs);
     p[j] = a * cs - b * sn;
@@ -414,6 +438,26 @@ __global__ void kv_store_kernel(const float* __restrict__ K, const float* __rest
 __global__ void kv_pos_kernel(int64_t pos0, int n, int ring, long long* __restrict__ kv_pos) {
     const int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r < n) kv_pos[(pos0 + r) % ring] = (long long) (pos0 + r);
+}
+
+// batched kv_pos update across slots/positions: grid (n + 127) / 128, 128 threads
+__global__ void kv_pos_batch_kernel(const InjRowMeta* __restrict__ meta, int n, int ring) {
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r < n) meta[r].kv_pos[meta[r].pos % ring] = (long long) meta[r].pos;
+}
+
+// batched FP16 KV ring scatter for layer `lay_off`: grid m_n, 256 threads
+__global__ void kv_store_batch_kernel(const float* __restrict__ K, const float* __restrict__ V, int kvd,
+                                      size_t lay_off, int ring, const InjRowMeta* __restrict__ meta) {
+    const int r = blockIdx.x;
+    const InjRowMeta& M = meta[r];
+    const size_t slot = (size_t) (M.pos % ring);
+    __half* Kr = M.Kr + lay_off;
+    __half* Vr = M.Vr + lay_off;
+    for (int i = threadIdx.x; i < kvd; i += blockDim.x) {
+        Kr[slot * kvd + i] = __float2half(K[(size_t) r * kvd + i]);
+        Vr[slot * kvd + i] = __float2half(V[(size_t) r * kvd + i]);
+    }
 }
 
 // one (head, row) per block, kHeadDim threads: the row at position n_past + row reads the ring's positions in
@@ -1253,6 +1297,9 @@ struct GlmDflash::Impl {
     int* btok_h = nullptr;
     BatchSlotMeta* bmeta_h = nullptr;
     cudaEvent_t bemb_ev = nullptr;
+    InjRowMeta* binj_meta_d = nullptr;
+    InjRowMeta* binj_meta_h = nullptr;
+    cudaEvent_t binj_ev = nullptr;
 
     size_t q8(int n) const { return (size_t) n / 32 * 36; }
 };
@@ -1304,6 +1351,8 @@ GlmDflash::~GlmDflash() {
     if (d_->btok_h) cudaFreeHost(d_->btok_h);
     if (d_->bmeta_h) cudaFreeHost(d_->bmeta_h);
     if (d_->bemb_ev) cudaEventDestroy(d_->bemb_ev);
+    if (d_->binj_meta_h) cudaFreeHost(d_->binj_meta_h);
+    if (d_->binj_ev) cudaEventDestroy(d_->binj_ev);
     if (d_->ds) cudaStreamDestroy(d_->ds);
     cudaSetDevice(cur);
 }
@@ -1392,7 +1441,8 @@ bool GlmDflash::ensure_slots(int n_slots, std::string& err) {
             al(max_n * kTopKSlices * (size_t) m.top_k * f4) + al(max_n * kTopKSlices * (size_t) m.top_k * sizeof(int)) +
             al(max_n * sizeof(int)) + al(max_n * f4) +
             al((size_t) max_g * kAttnSplits * (size_t) m.n_kv * kAttnQ * kAttnPart * f4) +
-            al((size_t) max_g * sizeof(BatchSlotMeta));
+            al((size_t) max_g * sizeof(BatchSlotMeta)) +
+            al((size_t) kInjRows * sizeof(InjRowMeta));
         if (!ck(cudaMalloc(&m.bbuf, need), "multi-slot batch buffers", err)) {
             cudaSetDevice(cur);
             return false;
@@ -1427,12 +1477,15 @@ bool GlmDflash::ensure_slots(int n_slots, std::string& err) {
         m.bconf = tf(max_n);
         m.battn_part = tf((size_t) max_g * kAttnSplits * (size_t) m.n_kv * kAttnQ * kAttnPart);
         m.bmeta_d = (BatchSlotMeta*) tb((size_t) max_g * sizeof(BatchSlotMeta));
+        m.binj_meta_d = (InjRowMeta*) tb((size_t) kInjRows * sizeof(InjRowMeta));
         if ((size_t) (p - (uint8_t*) m.bbuf) > need ||
             !ck(cudaHostAlloc((void**) &m.bemb_h, max_B * (size_t) m.E * f4, cudaHostAllocPortable), "batch emb_h", err) ||
             !ck(cudaHostAlloc((void**) &m.btok_h, max_n * sizeof(int), cudaHostAllocPortable), "batch tok_h", err) ||
             !ck(cudaHostAlloc((void**) &m.bconf_h, max_n * f4, cudaHostAllocPortable), "batch conf_h", err) ||
             !ck(cudaHostAlloc((void**) &m.bmeta_h, (size_t) max_g * sizeof(BatchSlotMeta), cudaHostAllocPortable), "batch meta_h", err) ||
-            !ck(cudaEventCreateWithFlags(&m.bemb_ev, cudaEventDisableTiming), "batch emb_ev", err)) {
+            !ck(cudaHostAlloc((void**) &m.binj_meta_h, (size_t) kInjRows * sizeof(InjRowMeta), cudaHostAllocPortable), "batch inj_meta_h", err) ||
+            !ck(cudaEventCreateWithFlags(&m.bemb_ev, cudaEventDisableTiming), "batch emb_ev", err) ||
+            !ck(cudaEventCreateWithFlags(&m.binj_ev, cudaEventDisableTiming), "batch inj_ev", err)) {
             cudaSetDevice(cur);
             return false;
         }
@@ -2010,6 +2063,120 @@ bool GlmDflash::inject_feat(const float* feat_dev, int64_t p0, int n, cudaStream
         for (int i = 0; i < m_n; ++i) m.kv_pos_h[(size_t) ((pos0 + i) % m.ring)] = pos0 + i;
     }
     if (!ck(cudaGetLastError(), "inject_feat", err)) return false;
+    return true;
+}
+
+bool GlmDflash::inject_feat_batch(const int* slots, const float* const* feat_devs, const int64_t* p0s, const int* ns,
+                                  int n_conv, cudaStream_t s, std::string& err) {
+    Impl& m = *d_;
+    if (n_conv <= 0) return true;
+    if (m.binj_meta_d == nullptr || m.binj_meta_h == nullptr || m.binj_ev == nullptr || dflash_dump_on()) {
+        const int saved = m.cur_slot;
+        for (int c = 0; c < n_conv; ++c) {
+            if (ns[c] <= 0 || feat_devs[c] == nullptr) continue;
+            select_slot(slots[c]);
+            if (!inject_feat(feat_devs[c], p0s[c], ns[c], s, err)) {
+                select_slot(saved);
+                return false;
+            }
+        }
+        select_slot(saved);
+        return true;
+    }
+    const int KE = m.K * m.E, kvd = m.n_kv * kHeadDim;
+    cudaSetDevice(m.dev);
+    if (m.inj_pending && m.is != nullptr) {
+        cudaStreamSynchronize(m.is);
+        m.inj_pending = false;
+    }
+    int ci = 0, coff = 0;
+    while (ci < n_conv) {
+        while (ci < n_conv && (ns[ci] <= 0 || feat_devs[ci] == nullptr || coff >= ns[ci])) {
+            ++ci;
+            coff = 0;
+        }
+        if (ci >= n_conv) break;
+        cudaEventSynchronize(m.binj_ev);
+        int m_n = 0;
+        while (ci < n_conv && m_n < kInjRows) {
+            const int rem = ns[ci] - coff;
+            if (rem <= 0 || feat_devs[ci] == nullptr) {
+                ++ci;
+                coff = 0;
+                continue;
+            }
+            const int take = std::min(rem, kInjRows - m_n);
+            const int sl = slots[ci];
+            if (sl < 0 || sl >= (int) m.slots.size()) {
+                err = "glm dflash: invalid slot in inject_feat_batch";
+                return false;
+            }
+            if (!ck(cudaMemcpyAsync(m.feat + (size_t) m_n * KE, feat_devs[ci] + (size_t) coff * KE,
+                                    (size_t) take * KE * sizeof(float), cudaMemcpyDeviceToDevice, s),
+                    "inject_feat_batch copy", err))
+                return false;
+            const bool cur = sl == m.cur_slot;
+            __half* Kr = cur ? m.Kr : m.slots[(size_t) sl].Kr;
+            __half* Vr = cur ? m.Vr : m.slots[(size_t) sl].Vr;
+            long long* kvp = cur ? m.kv_pos : m.slots[(size_t) sl].kv_pos;
+            auto& kvp_h = cur ? m.kv_pos_h : m.slots[(size_t) sl].kv_pos_h;
+            for (int i = 0; i < take; ++i) {
+                const int64_t pos = p0s[ci] + coff + i;
+                m.binj_meta_h[m_n + i] = InjRowMeta{Kr, Vr, kvp, pos};
+                kvp_h[(size_t) (pos % m.ring)] = pos;
+            }
+            m_n += take;
+            coff += take;
+            if (coff >= ns[ci]) {
+                ++ci;
+                coff = 0;
+            }
+        }
+        if (m_n == 0) break;
+        cudaMemcpyAsync(m.binj_meta_d, m.binj_meta_h, (size_t) m_n * sizeof(InjRowMeta), cudaMemcpyHostToDevice, s);
+        cudaEventRecord(m.binj_ev, s);
+        kv_pos_batch_kernel<<<(m_n + 127) / 128, 128, 0, s>>>(m.binj_meta_d, m_n, m.ring);
+        gf::quantize_q8_1(m.feat, m.fq, m_n * KE, s);
+        gf::MvJob jfc{m.fc.w, m.fq, xf_for(m.fc.type, m.feat), m.g, nullptr, 1.0f, m.fc.type, KE, m.E};
+        jfc.ncol = m_n;
+        jfc.approx = true;
+        jfc.xq_cstride = (int64_t) m.q8(KE);
+        jfc.xf_cstride = KE;
+        jfc.y_cstride = m.E;
+        if (!gf::mv_wide(&jfc, 1, s)) {
+            err = "glm dflash: fc (inject_feat_batch)";
+            return false;
+        }
+        if (dflash_fused_on() && m.E % 256 == 0) {
+            rms_rows_q8_1_kernel<<<m_n, 256, 0, s>>>(m.g, m.E, m.enc_norm, m.eps, m.E, m.gn, m.E, (BlkQ8_1*) m.gq);
+        } else {
+            rms_rows_kernel<<<m_n, 256, 0, s>>>(m.g, m.E, m.enc_norm, m.eps, m.E, m.gn, m.E);
+            gf::quantize_q8_1(m.gn, m.gq, m_n * m.E, s);
+        }
+        for (int il = 0; il < m.n_layer; ++il) {
+            const auto& Ly = m.L[(size_t) il];
+            gf::MvJob jkv[2] = {
+                {Ly.k.w, m.gq, xf_for(Ly.k.type, m.gn), m.kc, nullptr, 1.0f, Ly.k.type, m.E, kvd},
+                {Ly.v.w, m.gq, xf_for(Ly.v.type, m.gn), m.vc, nullptr, 1.0f, Ly.v.type, m.E, kvd},
+            };
+            for (int t = 0; t < 2; ++t) {
+                jkv[t].ncol = m_n;
+                jkv[t].approx = true;
+                jkv[t].xq_cstride = (int64_t) m.q8(m.E);
+                jkv[t].xf_cstride = m.E;
+                jkv[t].y_cstride = kvd;
+            }
+            if (!gf::mv_wide(jkv, 2, s)) {
+                err = "glm dflash: context K / V (inject_feat_batch)";
+                return false;
+            }
+            head_norm_rope_inj_batch_kernel<<<dim3(m.n_kv, m_n), kHeadDim / 2, 0, s>>>(
+                m.kc, m.n_kv, Ly.k_norm, m.eps, m.rope_base, m.binj_meta_d);
+            kv_store_batch_kernel<<<m_n, 256, 0, s>>>(
+                m.kc, m.vc, kvd, (size_t) il * m.ring * kvd, m.ring, m.binj_meta_d);
+        }
+    }
+    if (!ck(cudaGetLastError(), "inject_feat_batch", err)) return false;
     return true;
 }
 

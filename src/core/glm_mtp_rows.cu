@@ -1292,6 +1292,10 @@ bool Glm5Model::mtpw_dflash_inject_and_draft(const int* seqs, const int* counts,
         const char* v = getenv("MAYA_GLM_MULTI_DFLASH_BATCH");
         return v == nullptr || std::atoi(v) != 0;
     }();
+    int inj_slots[gf::kMaxMvNt], inj_n[gf::kMaxMvNt];
+    const float* inj_feats[gf::kMaxMvNt];
+    int64_t inj_p0[gf::kMaxMvNt];
+    int n_inj = 0;
     int act_idx[gf::kMaxMvNt], act_slots[gf::kMaxMvNt], act_nd[gf::kMaxMvNt];
     int32_t act_anc[gf::kMaxMvNt];
     int64_t act_np[gf::kMaxMvNt];
@@ -1300,14 +1304,18 @@ bool Glm5Model::mtpw_dflash_inject_and_draft(const int* seqs, const int* counts,
         const int sq = seqs[c];
         spec_steps_ += (uint64_t) (counts[c] - 1);
         spec_hits_ += (uint64_t) (keep[c] - 1);
-        D.select_slot(sq);
         const int64_t p0 = M->p0[(size_t) sq];
         if (!valid[c]) {
             // Re-seed this slot cleanly from newly decoded rows without blocking the device.
+            D.select_slot(sq);
             D.reset_async(0, s);
         }
         if (keep[c] > 0) {
-            if (!D.inject_feat(M->df_cap + (size_t) row * (size_t) K * E, p0, keep[c], s, err)) return false;
+            inj_slots[n_inj] = sq;
+            inj_feats[n_inj] = M->df_cap + (size_t) row * (size_t) K * E;
+            inj_p0[n_inj] = p0;
+            inj_n[n_inj] = keep[c];
+            ++n_inj;
         }
         if (nd[c] > 0) {
             act_idx[n_act] = c;
@@ -1316,6 +1324,16 @@ bool Glm5Model::mtpw_dflash_inject_and_draft(const int* seqs, const int* counts,
             act_np[n_act] = p0 + keep[c];
             act_nd[n_act] = nd[c];
             ++n_act;
+        }
+    }
+    if (n_inj > 0) {
+        if (df_batch_on && n_inj >= 2) {
+            if (!D.inject_feat_batch(inj_slots, inj_feats, inj_p0, inj_n, n_inj, s, err)) return false;
+        } else {
+            for (int i = 0; i < n_inj; ++i) {
+                D.select_slot(inj_slots[i]);
+                if (!D.inject_feat(inj_feats[i], inj_p0[i], inj_n[i], s, err)) return false;
+            }
         }
     }
     if (df_batch_on && n_act >= 2) {
