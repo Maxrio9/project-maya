@@ -3505,15 +3505,18 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         // weights + MAYA_GLM_PREFILL_CPU_ROW_MS a row, times the learned balance kappa) stays under the PCIe time of
         // what is left.  Their rows go last in the sorted order; their outputs are uploaded into OUTP before the
         // combine.  MAYA_GLM_PREFILL_CPU=0: off.
+        static const char* base_env = getenv("MAYA_GLM_PREFILL_CPU_BASE");
+        const double cpu_base = base_env != nullptr ? std::atof(base_env) : (Ly.exl3 ? 1.0 : 2.0);
         std::vector<Staged> cpu_set;
         {
             static const char* row_env = getenv("MAYA_GLM_PREFILL_CPU_ROW_MS");
             // the planning cost of a row: the env's, else learned from the layers before (their host time less an
-            // expert's weights each, over their rows; one 3090 beside 2x Xeon 6152: ~0.056 ms)
+            // expert's weights each, over their rows; EXL3 K4 Xeon w7-3465X ~0.016 ms/row vs GGUF ~0.05 ms/row)
             // (repeatable answers - glmfast::repeatable: the split is planned from fixed inputs only - a row's start
             // cost, the cached calibration's copy rate, kappa 1, every prestage copy still owed - since the CPU lane
             // and this GPU give different bits for an expert, a split learned from measured times parts two runs)
-            const double row_ms = row_env != nullptr ? std::atof(row_env) : rep ? PrefillState::kRowMs0 : S->row_ms;
+            const double row_ms0 = Ly.exl3 ? 0.016 : PrefillState::kRowMs0;
+            const double row_ms = row_env != nullptr ? std::atof(row_env) : rep ? row_ms0 : S->row_ms;
             if (!link_pf && cpu_lane(il) && glmpfs::share_ok(F->tier.get(), il)) {   // glm-dsa B8.4 / B9.9: split RAM experts take the node-split share
                 std::vector<size_t> ram_i;
                 int n_pcie = 0;
@@ -3546,10 +3549,9 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 const int cpu_cap = moe_window_rows((size_t) T, g) - (calc_on ? T : 0);
                 int cpu_rows_taken = 0;
                 for (size_t i : ram_i) {
-                    // (an expert's fixed cost is about twice the lane's one-token expert: its weights, and the
-                    // multi-row kernel's unpacking of every row)
-                    const double c = (rep ? 1.0 : S->kappa) * (2.0 * F->cpu_c_ms + row_ms * S->h_counts[staged[i].e]);
-                    if (t_cpu + c > t_pcie - p_ms && !glmpf::lane_first(g, S->h_counts[staged[i].e], p_ms, 2.0 * F->cpu_c_ms, row_ms)) break;   // glm-dsa B14.7
+                    // (EXL3 processes rows concurrently from trellis weights in 1.0x single-expert fixed overhead; non-EXL3 ~2.0x)
+                    const double c = (rep ? 1.0 : S->kappa) * (cpu_base * F->cpu_c_ms + row_ms * S->h_counts[staged[i].e]);
+                    if (t_cpu + c > t_pcie - p_ms && !glmpf::lane_first(g, S->h_counts[staged[i].e], p_ms, cpu_base * F->cpu_c_ms, row_ms)) break;   // glm-dsa B14.7
                     if (cpu_rows_taken + S->h_counts[staged[i].e] > cpu_cap) break;
                     cpu_rows_taken += S->h_counts[staged[i].e];
                     take[i] = 1;
@@ -4587,7 +4589,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             }
             if (cpu_nrows >= 64)   // (a layer with a few rows says little about the per-row cost)
                 S->row_ms = 0.5 * S->row_ms +
-                            0.5 * std::max(0.005, (dt - 2.0 * (double) ncx * F->cpu_c_ms) / (double) cpu_nrows);
+                            0.5 * std::max(0.005, (dt - cpu_base * (double) ncx * F->cpu_c_ms) / (double) cpu_nrows);
             // the balance: when the copy stream's staged copies ended against when the host's experts did, both from
             // the plan's start (prestage copies it still owed and x's way down included)
             if (n_staged_pcie > 0) {
