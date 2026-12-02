@@ -3578,7 +3578,9 @@ static int glm_pack_generate(const Options& o) {
                 ready += !gp->inflight && gp->pending >= 0;
                 active += gp->inflight || gp->pending >= 0;
             }
-            const int k = std::max(1, split_rows > 0 ? split_rows : model.seq_count());
+            int k = std::max(1, split_rows > 0 ? split_rows : model.seq_count());
+            static const int df_group_cap = (int) std::max<int64_t>(0, env_num("MAYA_GLM_MULTI_DFLASH_GROUP_CAP", 0));
+            if (use_df_win && df_group_cap > 0) k = std::min(k, df_group_cap);
             const std::vector<int> sizes = maya::core::split_groups(ready, active, k, even_groups);
             std::vector<Gen*> rdy;
             for (auto& gp : gens)

@@ -48,7 +48,7 @@ constexpr int kMaxMvJobs = 8;
 bool mv(const MvJob* jobs, int n, cudaStream_t s);
 /// The most activations mv_nt() takes at once (the rows of one batched decode step: one a conversation, or a
 /// conversation's verify window of several with MAYA_GLM_MULTI_MTP).
-constexpr int kMaxMvNt = 16;
+constexpr int kMaxMvNt = 32;
 /// mv() for nt activations at once (nt <= kMaxMvNt; 1 = mv()), the jobs' ncol 1: each job's xq / xf hold nt activations
 /// one after another (n_in values each) and its y nt outputs (n_out each).  Output t is bit for bit what mv() gives
 /// for activation t alone, and each weight row is read from memory once for all of them (more than 8 activations: once
@@ -487,7 +487,7 @@ struct MoeWin {
     float limit = 0.0f;
     size_t down_off = 0;
 };
-constexpr int kMaxWinTokens = kMaxMvCols;   // the window's tokens moe_win_experts groups (16 x 8 entries)
+constexpr int kMaxWinTokens = kMaxMvNt;   // the window's tokens moe_win_experts groups (32 x 8 entries)
 /// par_group: the grouping with a thread an entry (moe_win_group's par), the same arrays
 bool moe_win_experts(int gu_type, int d_type, const MoeWin& w, cudaStream_t s, bool par_group = false);
 /// moe_win_experts' grouping alone (w's plan_ptr, T, k -> grp_ptr / grp_start / grp_ent / n_groups), for kernels of

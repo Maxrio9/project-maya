@@ -1024,8 +1024,8 @@ struct Glm5Model::FastState {
         unsigned int* scr = nullptr;        // [0] the layer's scratch claims, [1] sticky: a slot taken twice
         unsigned int* scr_h = nullptr;      // pinned: [1] read after the window
         unsigned int* cpu_seq_w = nullptr;  // [tmax] seq words 64 bytes apart
-        gf::CpuAnswer* ans_h[16] = {};      // host-mapped answer slots for tokens 1.. (token 0: cpu_ans_h)
-        void* ans_d[16] = {};
+        gf::CpuAnswer* ans_h[gf::kMaxMvNt] = {};      // host-mapped answer slots for tokens 1.. (token 0: cpu_ans_h)
+        void* ans_d[gf::kMaxMvNt] = {};
         bool per_token = false;             // the batched MoE off for this pass (the redo after a scratch clash)
         bool piped = false;                 // this window is a pipelined one (win_pipe_begin), not window()'s
         int pipe_t = -1;                    // window_pipe: the token whose layers are being enqueued (its KDA inputs

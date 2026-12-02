@@ -363,7 +363,7 @@ bool Glm5Model::win_alloc(int tmax, std::string& err) {
         err = "glm window: the window buffers overflowed their estimate";
         return false;
     }
-    for (int t = 1; t < tmax && t < 16; ++t) {
+    for (int t = 1; t < tmax && t < gf::kMaxMvNt; ++t) {
         void* h = nullptr;
         if (cudaHostAlloc(&h, sizeof(gf::CpuAnswer), cudaHostAllocMapped) != cudaSuccess) {
             cudaGetLastError();

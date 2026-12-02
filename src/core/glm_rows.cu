@@ -914,7 +914,7 @@ bool Glm5Model::rows_moe(int il, RowSeq* rw, int n, std::string& err) {
     const bool try_early_sh = early_route_env && fetch_overlap_chk && glmfast::group_experts_on() &&
                               glmfast::rows_win_route_on() && F->ram_resident && Ly.exl3 &&
                               maya::kernels::exl3::several_ok() && g.arch != GlmArch::GlmDsa &&
-                              n >= 2 && n <= 16 && F->win.scr != nullptr && F->win.fetch_s != nullptr;
+                              n >= 2 && n <= gf::kMaxWinTokens && F->win.scr != nullptr && F->win.fetch_s != nullptr;
     gf::MvJob j[3];
     j[0] = {Ly.router, nullptr, S->x, S->rlog, nullptr, 1.0f, gf::kTypeBF16, E, g.n_expert};
     j[1] = {Ly.sh_gate.q, S->xq, S->x, S->sh_g, nullptr, 1.0f, Ly.sh_gate.type, E, FFs};
@@ -957,7 +957,7 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err, bool early_sh)
     const int E = g.n_embd, FFs = g.n_ff_exp * g.n_shared, K = g.n_exp_used;
     if (n < 2) return false;
     const bool win_route = glmfast::rows_win_route_on() && F->ram_resident && Ly.exl3 && x3::several_ok() &&
-                           g.arch != GlmArch::GlmDsa && n <= 16 && W.scr != nullptr;
+                           g.arch != GlmArch::GlmDsa && n <= gf::kMaxWinTokens && W.scr != nullptr;
     const bool wide = n > F->rows_group && n <= F->rows_scr_rows && (F->all_in_vram || win_route);
     if ((n > F->rows_group && !wide) || (!win_route && F->rows_scratch == nullptr) || F->rows_scr == nullptr ||
         W.mplan_ptr == nullptr || W.tmax < n || (Ly.exl3 && (W.wh == nullptr || !x3::several_ok()))) {

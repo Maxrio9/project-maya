@@ -133,7 +133,7 @@ int Glm5Model::multi_dflash_setting() {
 int Glm5Model::multi_dflash_max() {
     static const int v = [] {
         const char* e = getenv("MAYA_GLM_MULTI_DFLASH_MAX");
-        return e != nullptr ? std::clamp(std::atoi(e), 0, 8) : 4;
+        return e != nullptr ? std::clamp(std::atoi(e), 0, 8) : 8;
     }();
     return v;
 }
@@ -264,7 +264,12 @@ bool Glm5Model::mtpw_alloc_dflash(std::string& err) {
     M->dflash_mode = true;
     M->W = std::min(dflash_->block(), std::min(kWinMax, rows_max()));
     M->n_seq = seq_count();
+    static const int df_group_cap = [] {
+        const char* e = getenv("MAYA_GLM_MULTI_DFLASH_GROUP_CAP");
+        return e != nullptr ? std::max(0, std::atoi(e)) : 0;
+    }();
     M->bak_n = std::min(M->n_seq, std::max(2, multi_dflash_max()));
+    if (df_group_cap > 0) M->bak_n = std::min(M->bak_n, std::max(2, df_group_cap));
     const int n = M->n_seq;
     const size_t DI = (size_t) g.d_inner(), E = (size_t) g.n_embd, hcE = (size_t) g.hc * E;
     M->kin_of.assign((size_t) g.n_layers + 1, -1);

@@ -2887,8 +2887,12 @@ __global__ void __launch_bounds__(HC_THREADS) hc3_kernel(const MAYA_GRID_CONSTAN
 // args (its own partials and barrier counter): the same block function, so each row's arithmetic is meant to be the
 // one-row kernel's (glm_rows_kernels_test compares them bitwise)
 struct HcBatch {
-    HcArgs a[kMaxMvNt];
+    HcArgs a[16];
 };
+static_assert(sizeof(HcBatch) <= 4096, "HcBatch exceeds CUDA constant limit");
+static_assert(sizeof(DsaScoreRows) <= 4096, "DsaScoreRows exceeds CUDA constant limit");
+static_assert(sizeof(DsaSelectRows) <= 4096, "DsaSelectRows exceeds CUDA constant limit");
+static_assert(sizeof(CpuWaitRows) <= 4096, "CpuWaitRows exceeds CUDA constant limit");
 __global__ void __launch_bounds__(HC_THREADS) hc3_rows_kernel(const MAYA_GRID_CONSTANT HcBatch rb) {
     hc3_block(rb.a[blockIdx.y], gridDim.x, blockIdx.x);
 }
@@ -5249,17 +5253,17 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
     __shared__ float s_bv[32];
     __shared__ int s_bi[32];
     __shared__ int s_ids_t[8];
-    __shared__ int s_w_ids[16][8];
-    __shared__ float s_w_w[16][8];
-    __shared__ unsigned long long s_w_tab[16][8], s_w_rtab[16][8];
-    __shared__ unsigned int s_w_cnt[16][8];
-    __shared__ uint8_t s_w_ho[16][8];
-    __shared__ int s_w_bad[16];
-    __shared__ int s_w_umap[16][8];
-    __shared__ int s_u_eid[128];
-    __shared__ uint8_t s_u_freq[128], s_u_promo[128], s_u_claimed[128];
-    __shared__ unsigned int s_u_rc[128];
-    __shared__ unsigned long long s_u_rtab[128], s_u_ptr[128];
+    __shared__ int s_w_ids[kMaxWinTokens][8];
+    __shared__ float s_w_w[kMaxWinTokens][8];
+    __shared__ unsigned long long s_w_tab[kMaxWinTokens][8], s_w_rtab[kMaxWinTokens][8];
+    __shared__ unsigned int s_w_cnt[kMaxWinTokens][8];
+    __shared__ uint8_t s_w_ho[kMaxWinTokens][8];
+    __shared__ int s_w_bad[kMaxWinTokens];
+    __shared__ int s_w_umap[kMaxWinTokens][8];
+    __shared__ int s_u_eid[kMaxWinTokens * 8];
+    __shared__ uint8_t s_u_freq[kMaxWinTokens * 8], s_u_promo[kMaxWinTokens * 8], s_u_claimed[kMaxWinTokens * 8];
+    __shared__ unsigned int s_u_rc[kMaxWinTokens * 8];
+    __shared__ unsigned long long s_u_rtab[kMaxWinTokens * 8], s_u_ptr[kMaxWinTokens * 8];
     __shared__ unsigned long long s_sp[kSpares];
     __shared__ int s_scr_eid[16];
     __shared__ int16_t s_eid_to_u[512];
@@ -5268,8 +5272,8 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
         s_cs_w[kRouteWarps][8];
     __shared__ unsigned int s_mask_w[kRouteWarps], s_fetch_w[kRouteWarps], s_promo_w[kRouteWarps], s_cpu_w[kRouteWarps];
     __shared__ int s_bad;
-    __shared__ MoeRequest* s_pub_rq[16];
-    __shared__ unsigned int s_pub_seq[16];
+    __shared__ MoeRequest* s_pub_rq[kMaxWinTokens];
+    __shared__ unsigned int s_pub_seq[kMaxWinTokens];
     constexpr int kHeadWords = (int) (offsetof(MoeRequest, x) / 8);
     __shared__ unsigned long long s_rq_w[kRouteWarps][kHeadWords];
     unsigned long long* const s_plan = s_plan_w[0];
@@ -5917,8 +5921,8 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_kernel(const MAYA
     __shared__ unsigned int s_u, s_seq_base;
     __shared__ unsigned int s_mask, s_fetch, s_promo, s_cpu;
     __shared__ int s_bad;
-    __shared__ MoeRequest* s_pub_rq[16];
-    __shared__ unsigned int s_pub_seq[16];
+    __shared__ MoeRequest* s_pub_rq[kMaxWinTokens];
+    __shared__ unsigned int s_pub_seq[kMaxWinTokens];
     constexpr int kHeadWords = (int) (offsetof(MoeRequest, x) / 8);
     __shared__ unsigned long long s_rq[kHeadWords];
 
@@ -6394,11 +6398,11 @@ __global__ void __launch_bounds__(256) moe_fetch_kernel(MoeDev d, int k, size_t 
 __global__ void __launch_bounds__(256) moe_fetch_win_kernel(const unsigned long long* fetch_src,
                                                             const unsigned long long* plan_ptr,
                                                             int n_ent, size_t n16) {
-    __shared__ unsigned long long s_src[128], s_dst[128];
+    __shared__ unsigned long long s_src[kMaxWinTokens * 8], s_dst[kMaxWinTokens * 8];
     __shared__ int s_nf;
     if (threadIdx.x == 0) {
         int nf = 0;
-        const int lim = n_ent < 128 ? n_ent : 128;
+        const int lim = n_ent < (kMaxWinTokens * 8) ? n_ent : (kMaxWinTokens * 8);
         for (int i = 0; i < lim; ++i) {
             const unsigned long long src = fetch_src[i];
             if (src != 0ull) {
@@ -8157,16 +8161,25 @@ void hc_rows(const HcArgs* a, int n, cudaStream_t s) {
     if (n <= 0) return;
     int cap = 0;
     const int mode = hc_mode(a[0], &cap);
-    const bool one = n > 1 && n <= kMaxMvNt && mode == 3 && a[0].n_embd == 4096 && cap >= n * (a[0].n_embd / HC2_EB);
+    const int per = a[0].n_embd / HC2_EB;
+    const int max_chunk = (mode == 3 && a[0].n_embd == 4096 && per > 0) ? std::min(16, cap / per) : 0;
+    const bool one = n > 1 && max_chunk >= 2;
     static std::atomic<bool> said[2] = {false, false};   // (each way said once: which one a run takes)
     if (n > 1 && !said[one ? 1 : 0].exchange(true))
         std::fprintf(stderr, "glm rows: hc of %d rows %s (hc mode %d, %d blocks resident at most, %d needed) - said once\n",
-                     n, one ? "in one launch" : "one launch a row", mode, cap, n * (a[0].n_embd / HC2_EB));
+                     n, one ? "in one launch" : "one launch a row", mode, cap, std::min(n, 16) * per);
     if (one) {
-        HcBatch b;
-        for (int i = 0; i < n; ++i) b.a[i] = a[i];
-        hc3_rows_kernel<<<dim3(a[0].n_embd / HC2_EB, n), HC_THREADS, 0, s>>>(b);
-        launch_check("hc3_rows");
+        for (int base = 0; base < n; base += max_chunk) {
+            const int w = std::min(max_chunk, n - base);
+            if (w == 1) {
+                hc(a[base], s);
+                continue;
+            }
+            HcBatch b;
+            for (int i = 0; i < w; ++i) b.a[i] = a[base + i];
+            hc3_rows_kernel<<<dim3(per, w), HC_THREADS, 0, s>>>(b);
+            launch_check("hc3_rows");
+        }
         return;
     }
     for (int i = 0; i < n; ++i) hc(a[i], s);
@@ -9119,7 +9132,7 @@ void moe_route(const float* logits, const float* bias, int n_expert, int k, floa
 }
 
 void moe_route_win(const MoeRouteWin& in, cudaStream_t s) {
-    if (in.T <= 0 || in.T > 16) return;
+    if (in.T <= 0 || in.T > kMaxWinTokens) return;
     if (const char* why = moe_limits_error(in.n_embd, in.k, in.n_expert)) {
         std::fprintf(stderr, "glm_fast moe_route_win: refused: %s\n", why);
         g_launch_errors.fetch_add(1, std::memory_order_relaxed);

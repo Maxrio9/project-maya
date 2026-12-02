@@ -1178,7 +1178,7 @@ bool Glm5Model::fast_setup(std::string& err) {
     // round's routes (every layer once + a verify window's drafts) fit as before, the host-mapped footprint 1 / 3 MB
     // instead of 8.4 MB (on the gfx1151 APU the big ring cost the Flash drafting decode ~0.8 %)
 #if defined(MAYA_USE_HIP)
-    F->md.ring_n = gf::ring_entries_for(NL + kWinMax);
+    F->md.ring_n = gf::ring_entries_for(NL + std::max(kWinMax, rows_max()));
     F->md.ring_stride = gf::ring_stride_for(g.n_embd);
 #else
     F->md.ring_n = (unsigned int) gf::kRingSize;
@@ -1345,7 +1345,7 @@ bool Glm5Model::fast_setup(std::string& err) {
                 F->scratch_bytes += extra;
                 size_t f0 = 0, f1 = 0, tot = 0;
                 cudaMemGetInfo(&f0, &tot);
-                if (!win_alloc(kWinMax, err)) return false;
+                if (!win_alloc(std::max(kWinMax, RT), err)) return false;
                 cudaMemGetInfo(&f1, &tot);
                 F->win_bytes += f0 > f1 ? f0 - f1 : 0;
                 cpu_win_alloc(F, g, exl3_);   // the merged CPU lane's rows (win_cpu_merged)
@@ -2847,14 +2847,14 @@ struct X3Rows {
 // window lanes' (win_lanes_make) and the grouped batched rows' (MAYA_GLM_GROUP_EXPERTS, fast_setup)
 void cpu_win_alloc(Glm5Model::FastState* F, const Glm5Geometry& g, bool exl3) {
     namespace kc = maya::kernels::cpu;
-    constexpr int kWinMax = Glm5Model::kWinMax;
+    const int max_t = std::max(Glm5Model::kWinMax, F->win.tmax);
     auto& C = F->cpu_win;
     if (!C.dn.empty()) return;
-    C.act.assign((size_t) kWinMax * kc::kNativeActBytes, 0);
-    C.hq.assign((size_t) kWinMax * 8 * kc::kNativeHBytes, 0);
-    C.ff.assign((size_t) kWinMax * 8 * g.n_ff_exp, 0.0f);
-    C.dn.assign((size_t) kWinMax * 8 * g.n_embd, 0.0f);
-    if (exl3) C.x3.assign((size_t) kWinMax * 8 * X3Rows::floats(g.n_embd, g.n_ff_exp), 0.0f);
+    C.act.assign((size_t) max_t * kc::kNativeActBytes, 0);
+    C.hq.assign((size_t) max_t * 8 * kc::kNativeHBytes, 0);
+    C.ff.assign((size_t) max_t * 8 * g.n_ff_exp, 0.0f);
+    C.dn.assign((size_t) max_t * 8 * g.n_embd, 0.0f);
+    if (exl3) C.x3.assign((size_t) max_t * 8 * X3Rows::floats(g.n_embd, g.n_ff_exp), 0.0f);
 }
 
 // matrix r (0 gate, 1 up, 2 down) of an EXL3 expert blob
@@ -2882,7 +2882,7 @@ void x3_gate_up_prep(const X3Rows* R, const float* const* x, int n, const maya::
 
 // ... then the piece's byte-sum products over the columns [c0, c1), the tile rows decoded once for all n
 void x3_gate_up_rows(const X3Rows* R, int n, const maya::kernels::cpu::Exl3Part& p, int r, int q, int c0, int c1) {
-    constexpr int kN = Glm5Model::kWinMax;
+    constexpr int kN = gf::kMaxMvNt;
     const float* xh[kN];
     float* acc[kN];
     for (int i = 0; i < n; ++i) {
@@ -2922,7 +2922,7 @@ void x3_down_prep(const X3Rows* R, int n, const maya::kernels::cpu::Exl3Part* pt
 
 // ... then the piece's byte-sum products over the columns [c0, c1), decoded once for all n
 void x3_down_rows(const X3Rows* R, int n, const maya::kernels::cpu::Exl3Part& pd, int q, int c0, int c1) {
-    constexpr int kN = Glm5Model::kWinMax;
+    constexpr int kN = gf::kMaxMvNt;
     const float* xh[kN];
     float* acc[kN];
     for (int i = 0; i < n; ++i) {
@@ -3241,7 +3241,7 @@ struct Glm5Model::FastState::WinLane {
         const std::function<void(glmfast::Workers&)>* fn = nullptr;
         std::atomic<int>* done = nullptr;
     };
-    static constexpr unsigned kJobs = 16;   // a window's tokens at most (kWinMax)
+    static constexpr unsigned kJobs = gf::kMaxMvNt;   // a window/group's tokens at most
     std::shared_ptr<glmfast::Workers> pool;
     std::vector<uint8_t> act, hq;
     std::vector<float> ff, dn, x3;   // (x3: an EXL3 pack's)
@@ -3299,13 +3299,14 @@ void Glm5Model::win_helper_merged(int il, int nb, const gf::MoeRequest* const* r
     const auto& ly = F->L[(size_t) il];
     const int K = g.n_exp_used, E = g.n_embd, NE = g.n_expert;
     const auto t0 = std::chrono::steady_clock::now();
-    constexpr int kMaxE = kWinMax * 8;
+    constexpr int kMaxW = gf::kMaxMvNt;
+    constexpr int kMaxE = kMaxW * 8;
     const uint8_t* ublob[kMaxE];
     int u_n[kMaxE] = {}, nu = 0;
-    int ent_u[kWinMax][8], ent_k[kWinMax][8], hn[kWinMax] = {};
-    int cn[kWinMax] = {};
-    const uint8_t* cblob[kWinMax][8];
-    float cw[kWinMax][8];
+    int ent_u[kMaxW][8], ent_k[kMaxW][8], hn[kMaxW] = {};
+    int cn[kMaxW] = {};
+    const uint8_t* cblob[kMaxW][8];
+    float cw[kMaxW][8];
     int32_t* pos = F->helper.pf_pos();
     float* rw = F->helper.pf_rw();
     const auto& RC = F->rc[(size_t) F->layer_rc[(size_t) il]];
@@ -3362,7 +3363,7 @@ void Glm5Model::win_helper_merged(int il, int nb, const gf::MoeRequest* const* r
     }
     // the CPU lane's experts meanwhile (each token's own, in its plan order)
     static thread_local std::vector<float> cpu_buf;
-    if (cpu_buf.size() < (size_t) kWinMax * E) cpu_buf.assign((size_t) kWinMax * E, 0.0f);
+    if (cpu_buf.size() < (size_t) kMaxW * E) cpu_buf.assign((size_t) kMaxW * E, 0.0f);
     const auto cpu_part = [&](int j) { return cpu_buf.data() + (size_t) j * E; };
     int cpu_ne = 0;
     for (int j = 0; j < nb; ++j)
@@ -3408,13 +3409,14 @@ void Glm5Model::win_helper_multi(int il, int nb, const gf::MoeRequest* const* rq
     const auto& ly = F->L[(size_t) il];
     const int K = g.n_exp_used, E = g.n_embd, NE = g.n_expert;
     const auto t0 = std::chrono::steady_clock::now();
-    int hn[kWinMax] = {}, hkeys[kWinMax * 8];
-    float hw[kWinMax * 8];
-    const float* hx[kWinMax];
-    float* hout[kWinMax];
-    int cn[kWinMax] = {};
-    const uint8_t* cblob[kWinMax][8];
-    float cw[kWinMax][8];
+    constexpr int kMaxW = gf::kMaxMvNt;
+    int hn[kMaxW] = {}, hkeys[kMaxW * 8];
+    float hw[kMaxW * 8];
+    const float* hx[kMaxW];
+    float* hout[kMaxW];
+    int cn[kMaxW] = {};
+    const uint8_t* cblob[kMaxW][8];
+    float cw[kMaxW][8];
     int rows = 0;
     for (int j = 0; j < nb; ++j) {
         hx[j] = rq[j]->x;
@@ -3440,7 +3442,7 @@ void Glm5Model::win_helper_multi(int il, int nb, const gf::MoeRequest* const* rq
     }
     // the CPU lane's experts meanwhile (each token's own, in its plan order)
     static thread_local std::vector<float> cpu_buf;
-    if (cpu_buf.size() < (size_t) kWinMax * E) cpu_buf.assign((size_t) kWinMax * E, 0.0f);
+    if (cpu_buf.size() < (size_t) kMaxW * E) cpu_buf.assign((size_t) kMaxW * E, 0.0f);
     const auto cpu_part = [&](int j) { return cpu_buf.data() + (size_t) j * E; };
     int cpu_ne = 0;
     for (int j = 0; j < nb; ++j)
@@ -3483,14 +3485,15 @@ void Glm5Model::win_cpu_merged(int il, int nb, const gf::MoeRequest* const* rq, 
     namespace kc = maya::kernels::cpu;
     const int n_ff = g.n_ff_exp, n_embd = g.n_embd, K = g.n_exp_used;
     auto& C = F->cpu_win;
-    constexpr int kMaxE = kWinMax * 8;
+    constexpr int kMaxW = gf::kMaxMvNt;
+    constexpr int kMaxE = kMaxW * 8;
     const auto t0 = std::chrono::steady_clock::now();
     // the tokens' CPU experts in plan order (their sums' order), each entry mapped to its distinct expert
-    int ne[kWinMax] = {};
-    float w[kWinMax][8];
-    int ent[kWinMax][8];
+    int ne[kMaxW] = {};
+    float w[kMaxW][8];
+    int ent[kMaxW][8];
     const uint8_t* ublob[kMaxE];
-    int u_n[kMaxE] = {}, u_ent[kMaxE][kWinMax];
+    int u_n[kMaxE] = {}, u_ent[kMaxE][kMaxW];
     int nu = 0;
     for (int j = 0; j < nb; ++j)
         for (int i = 0; i < K; ++i)
@@ -3552,8 +3555,8 @@ void Glm5Model::win_cpu_merged(int il, int nb, const gf::MoeRequest* const* rq, 
             });
         };
         pieces(n_ff, [&](int u, int r0, int r1) {
-            const void* a[kWinMax];
-            float* o[kWinMax];
+            const void* a[kMaxW];
+            float* o[kMaxW];
             for (int k = 0; k < u_n[u]; ++k) {
                 a[k] = C.act.data() + (size_t) (u_ent[u][k] / 8) * act_b;
                 o[k] = C.ff.data() + (size_t) u_ent[u][k] * n_ff;
@@ -3566,8 +3569,8 @@ void Glm5Model::win_cpu_merged(int il, int nb, const gf::MoeRequest* const* rq, 
                 kc::native_quant_h(nf, C.ff.data() + (size_t) e * n_ff, C.hq.data() + (size_t) e * h_b);
             }
         pieces(n_embd, [&](int u, int r0, int r1) {
-            const void* hh[kWinMax];
-            float* o[kWinMax];
+            const void* hh[kMaxW];
+            float* o[kMaxW];
             for (int k = 0; k < u_n[u]; ++k) {
                 hh[k] = C.hq.data() + (size_t) u_ent[u][k] * h_b;
                 o[k] = C.dn.data() + (size_t) u_ent[u][k] * n_embd;
@@ -3588,7 +3591,7 @@ void Glm5Model::win_cpu_merged(int il, int nb, const gf::MoeRequest* const* rq, 
     struct alignas(64) TokRem {
         std::atomic<int> v;
     };
-    TokRem tok_rem[kWinMax];
+    TokRem tok_rem[kMaxW];
     if (fused_comb)
         for (int j = 0; j < nb; ++j) tok_rem[j].v.store(ne[j], std::memory_order_relaxed);
     const auto run_half_x3 = [&](int h, glmfast::Workers& pool, bool with_tail) {
@@ -3600,25 +3603,25 @@ void Glm5Model::win_cpu_merged(int il, int nb, const gf::MoeRequest* const* rq, 
         };
         x3_jobs_tail(pool, n, n_embd, n_ff, [&](int i, int r, int q) {
             const int u = hu[i];
-            X3Rows R[kWinMax] = {};
-            const float* x[kWinMax];
+            X3Rows R[kMaxW] = {};
+            const float* x[kMaxW];
             ents(u, R);
             for (int k = 0; k < u_n[u]; ++k) x[k] = rq[u_ent[u][k] / 8]->x;
             x3_gate_up_prep(R, x, u_n[u], x3_p(u, r), r, q);
         }, [&](int i, int r, int q, int c0, int c1) {
             const int u = hu[i];
-            X3Rows R[kWinMax] = {};
+            X3Rows R[kMaxW] = {};
             ents(u, R);
             x3_gate_up_rows(R, u_n[u], x3_p(u, r), r, q, c0, c1);
         }, [&](int i, int q) {
             const int u = hu[i];
-            X3Rows R[kWinMax] = {};
+            X3Rows R[kMaxW] = {};
             ents(u, R);
             const kc::Exl3Part pt[3] = {x3_p(u, 0), x3_p(u, 1), x3_p(u, 2)};
             x3_down_prep(R, u_n[u], pt, q, g.swiglu_exp);
         }, [&](int i, int q, int c0, int c1) {
             const int u = hu[i];
-            X3Rows R[kWinMax] = {};
+            X3Rows R[kMaxW] = {};
             ents(u, R);
             x3_down_rows(R, u_n[u], x3_p(u, 2), q, c0, c1);
         }, [&](int i, int b) {
@@ -5639,9 +5642,9 @@ void Glm5Model::fast_service() {
         const char* v = getenv("MAYA_GLM_WIN_CPU");
         return v == nullptr || std::atoi(v) != 0;
     }();
-    const gf::MoeRequest* w_rq[kWinMax];
-    gf::CpuAnswer* w_ans[kWinMax];
-    unsigned int w_seq[kWinMax];
+    const gf::MoeRequest* w_rq[gf::kMaxMvNt];
+    gf::CpuAnswer* w_ans[gf::kMaxMvNt];
+    unsigned int w_seq[gf::kMaxMvNt];
     int w_n = 0, w_held = 0;   // the held routes with CPU-lane experts; all the held routes
     bool w_link = false;       // the held window goes to the linked helper in one call (MAYA_GLM_LINK_WIN)
     // MAYA_GLM_LINK_WIN=1 (opt-in; a linked helper, MAYA_GLM_EXPERT_HELPER=link): a verify window's routes are held
@@ -5827,13 +5830,13 @@ void Glm5Model::fast_service() {
         // (the lanes are made at the CPU lane's setup, after this thread started; an EXL3 pack's merged rows with them)
         // A batched rows step's group (MAYA_GLM_GROUP_EXPERTS, win_rows) is held the same way and merged on this part's
         // own pool - the other part works on its own group meanwhile; not with a helper GPU (it answers per route)
-        const bool lheld = link_win && rq->win_n > 1 && rq->win_rows == 0 && F->cpu_ans_h != nullptr &&
+        const bool lheld = link_win && rq->win_n > 1 && rq->win_n <= kWinMax && rq->win_rows == 0 && F->cpu_ans_h != nullptr &&
                            F->helper.pf_cap() >= kWinMax && !F->L[(size_t) rq->layer].exl3 &&
                            F->helper.pf_pair_ok(F->L[(size_t) rq->layer].gu_type, F->L[(size_t) rq->layer].d_type) &&
                            !F->helper_failed.load(std::memory_order_acquire);
         // the window call's layers (above): a window of several tokens, native experts, the helper's program has the
         // call.  A layer keeps one way from its first route to its last answer
-        const bool m_ok = !lheld && (m_mode != 0 || m_prof) && rq->win_n > 1 && rq->win_rows == 0 &&
+        const bool m_ok = !lheld && (m_mode != 0 || m_prof) && rq->win_n > 1 && rq->win_n <= kWinMax && rq->win_rows == 0 &&
                           F->cpu_ans_h != nullptr && F->helper.win_cap() >= kWinMax &&
                           !F->L[(size_t) rq->layer].exl3 && !F->helper_failed.load(std::memory_order_acquire);
         if (m_open && w_held == 0 && rq->layer != m_layer) m_open = false;   // (a layer that never ended: not measured)
@@ -5858,7 +5861,7 @@ void Glm5Model::fast_service() {
         if (rq->error != 0) {
             if (held) {   // a window token's invalid route: nothing to compute, but it may be the layer's last
                 ++w_held;
-                if (rq->win >= rq->win_n - 1 || w_held >= kWinMax) win_flush();
+                if (rq->win >= rq->win_n - 1 || w_held >= gf::kMaxMvNt) win_flush();
             } else {
                 F->processed.fetch_add(1, std::memory_order_release);
                 if (m_last) multi_done();
@@ -6181,12 +6184,12 @@ void Glm5Model::fast_service() {
         if (held) {
             if (rq->cpu_mask != 0u) {
                 w_rq[w_n] = rq;
-                w_ans[w_n] = rq->win > 0 && rq->win < 16 && F->win.ans_h[rq->win] != nullptr ? F->win.ans_h[rq->win]
+                w_ans[w_n] = rq->win > 0 && rq->win < gf::kMaxMvNt && F->win.ans_h[rq->win] != nullptr ? F->win.ans_h[rq->win]
                                                                                             : F->cpu_ans_h;
                 w_seq[w_n++] = next;
             }
             ++w_held;
-            if (rq->win >= rq->win_n - 1 || w_held >= kWinMax) win_flush();
+            if (rq->win >= rq->win_n - 1 || w_held >= gf::kMaxMvNt) win_flush();
             ++next;
             continue;
         }
@@ -6212,7 +6215,7 @@ void Glm5Model::fast_service() {
                 }
             // a verify window's token answers into its own slot (the device waits for them at the layer's end)
             gf::CpuAnswer* ans = F->cpu_ans_h;
-            if (rq->win > 0 && rq->win < 16 && F->win.ans_h[rq->win] != nullptr) ans = F->win.ans_h[rq->win];
+            if (rq->win > 0 && rq->win < gf::kMaxMvNt && F->win.ans_h[rq->win] != nullptr) ans = F->win.ans_h[rq->win];
             if (F->helper.device() >= 0) {
                 const auto& ly = F->L[(size_t) rq->layer];
                 std::fill_n(ans->part, g.n_embd, 0.0f);
