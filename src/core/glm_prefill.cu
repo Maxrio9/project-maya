@@ -727,6 +727,8 @@ struct Glm5Model::PrefillState {
     // weight scratch
     uint16_t* w16 = nullptr;
     int64_t w16_elems = 0;
+    int64_t w16_base_elems = 0;
+    int64_t w16_max_elems = 0;
     int64_t w16_mmq_elems = 0;   // its size before the FP16 expert products' room (the Volta FP16 rule's test)
     float* w32 = nullptr;
     int64_t w32_elems = 0;
@@ -1180,6 +1182,14 @@ void Glm5Model::prefill_settle(double pinned_share) {
     prefill_cap(pick.chunk, "--prefill auto at 85%");
 }
 
+static bool prefill_w16_cache_on() {
+    static const bool on = [] {
+        const char* v = getenv("MAYA_GLM_PREFILL_W16_CACHE");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 // the weight scratch the prompt path keeps beside a chunk's rows: {BF16 elements, F32 elements}
 static std::pair<int64_t, int64_t> weight_scratch(const Glm5Geometry& g, bool has_dsa) {
     const int64_t E = g.n_embd;
@@ -1383,73 +1393,79 @@ bool Glm5Model::prefill_setup(std::string& err) {
         }
     }
     // the chunk and its prestage slots for a lend cap of `pct`% of the pool's slots (chunk 0: none fits)
-    S->choose = [=, this](int64_t pct) -> PrefillPoolFit {
-        const auto nonring = [&](int64_t T) {
-            const auto pu = prefill_bytes_for((size_t) T);
-            return prefill_layout_bytes(pu.first + pu.second, w16_elems, w32_elems, ws_bytes, gbuf);
+    auto make_choose = [=, this](int64_t w16_n) {
+        return [=, this](int64_t pct) -> PrefillPoolFit {
+            const auto nonring = [&](int64_t T) {
+                const auto pu = prefill_bytes_for((size_t) T);
+                return prefill_layout_bytes(pu.first + pu.second, w16_n, w32_elems, ws_bytes, gbuf);
+            };
+            if (S->measured_per >= 0) {
+                const size_t loan = prefill_pool_loan(S->measured_per, keep, stride_sum, is_auto ? pct : 100, fixed_bytes);
+                return prefill_pool_fit(S->T, S->NP, gstride, loan, is_auto, nonring);
+            }
+            size_t lendable = 0;   // the bytes the pool can lend the prompt path
+            if (mb_env != nullptr) {
+                lendable = fixed_bytes;
+            } else if (stride_sum == 0) {
+                lendable = avail;
+            } else {
+                int64_t k = std::max<int64_t>(0, per - keep);
+                if (is_auto) k = std::min<int64_t>(k, pct * per / 100);
+                lendable = (size_t) k * stride_sum;
+            }
+            // the prestage slots chunk T leaves beside its buffers (at most ring_max), -1 when T does not fit at all
+            const auto room = [&](int64_t T) -> int64_t {
+                const size_t nr = nonring(T);
+                if (nr + 256 > lendable) return -1;
+                if (T < kPreMinT || gstride == 0) return ring_max;   // (a chunk this short carves no prestage buffer)
+                return std::min<int64_t>(ring_max, (int64_t) ((lendable - nr - 256) / gstride));
+            };
+            // Strata's biggest_chunk: every test rises with T, so the largest chunk that passes is a bisection on the grid.
+            const auto biggest = [&](int64_t floor) -> int64_t {
+                return prefill_grid_chunk(floor > 0 && gstride > 0 ? kPreMinT : 256, ceiling,
+                                          [&](int64_t t) { return room(t) >= floor; });
+            };
+            int64_t T = 0;
+            if (is_auto) {
+                if (g_.arch == GlmArch::GlmDsa && n_parts_ == 1 && !ring_set && ring_max > kPreMinSlots)
+                    T = biggest(kPreMinSlots);
+                if (T == 0) T = biggest(ring_max);
+                if (T == 0 && ring_max > kPreMinSlots) T = biggest(kPreMinSlots);
+                if (T == 0) T = biggest(0);
+            } else {
+                for (int64_t c = ceiling; c >= 256; c /= 2)
+                    if (room(c) >= 0) {
+                        T = c;
+                        break;
+                    }
+                if (T == 0 && ceiling > 0 && ceiling < 256 && room(ceiling) >= 0) T = ceiling;
+            }
+            if (T == 0) return {};
+            const int64_t r = room(T);
+            const int np = T >= kPreMinT && r >= kPreMinSlots ? (int) r : 0;
+            Carve c{nullptr, nonring(T)};
+            c.take<uint8_t>((size_t) np * gstride);
+            return {(int) T, np, c.off, lendable};
         };
-        if (S->measured_per >= 0) {
-            const size_t loan = prefill_pool_loan(S->measured_per, keep, stride_sum, is_auto ? pct : 100, fixed_bytes);
-            return prefill_pool_fit(S->T, S->NP, gstride, loan, is_auto, nonring);
-        }
-        size_t lendable = 0;   // the bytes the pool can lend the prompt path
-        if (mb_env != nullptr) {
-            lendable = fixed_bytes;
-        } else if (stride_sum == 0) {
-            lendable = avail;
-        } else {
-            int64_t k = std::max<int64_t>(0, per - keep);
-            if (is_auto) k = std::min<int64_t>(k, pct * per / 100);
-            lendable = (size_t) k * stride_sum;
-        }
-        // the prestage slots chunk T leaves beside its buffers (at most ring_max), -1 when T does not fit at all
-        const auto room = [&](int64_t T) -> int64_t {
-            const size_t nr = nonring(T);
-            if (nr + 256 > lendable) return -1;
-            if (T < kPreMinT || gstride == 0) return ring_max;   // (a chunk this short carves no prestage buffer)
-            return std::min<int64_t>(ring_max, (int64_t) ((lendable - nr - 256) / gstride));
-        };
-        // Strata's biggest_chunk: every test rises with T, so the largest chunk that passes is a bisection on the grid.
-        // A test for a prestage buffer (floor > 0) is searched from kPreMinT up: a shorter chunk carves none, so it
-        // "passed" any floor, the test was not monotonic there, and a card whose pool could not hold the whole ring
-        // beside a 1024-token chunk got 768-token chunks with no ring at all instead of the largest chunk with a part
-        // of it (#673: a 20 GB card, Maya-S24 at 256K: 768 where 10240 fit, half the prompt speed)
-        const auto biggest = [&](int64_t floor) -> int64_t {
-            return prefill_grid_chunk(floor > 0 && gstride > 0 ? kPreMinT : 256, ceiling,
-                                      [&](int64_t t) { return room(t) >= floor; });
-        };
-        int64_t T = 0;
-        if (is_auto) {
-            // glm-dsa L1-2, one GPU: the card holds ~18 of a layer's 256 experts, so every chunk streams nearly the
-            // whole model (~110 GB on a V100, a fifth of it from the disk) - the fewest chunks win over a full
-            // prestage buffer: the largest chunk that keeps 16 slots, the buffer whatever room is left
-            // (UD-IQ2_M, 1x V100, 17K context: chunks of 1,792 tokens beside 160 slots -> 12,288 beside 17; a 2K
-            // prompt 40.9 -> 15.9 s, 8K 98.1 -> 33.6 s, 16K 201.6 -> 68.0 s).  An explicit MAYA_GLM_PRESTAGE=<n>
-            // keeps the rule before: the largest chunk beside all n slots (=160: L1-1's chunks)
-            if (g_.arch == GlmArch::GlmDsa && n_parts_ == 1 && !ring_set && ring_max > kPreMinSlots)
-                T = biggest(kPreMinSlots);
-            if (T == 0) T = biggest(ring_max);
-            if (T == 0 && ring_max > kPreMinSlots) T = biggest(kPreMinSlots);
-            if (T == 0) T = biggest(0);
-        } else {
-            for (int64_t c = ceiling; c >= 256; c /= 2)
-                if (room(c) >= 0) {
-                    T = c;
-                    break;
-                }
-            if (T == 0 && ceiling > 0 && ceiling < 256 && room(ceiling) >= 0) T = ceiling;
-        }
-        if (T == 0) return {};
-        const int64_t r = room(T);
-        const int np = T >= kPreMinT && r >= kPreMinSlots ? (int) r : 0;
-        Carve c{nullptr, nonring(T)};
-        c.take<uint8_t>((size_t) np * gstride);
-        return {(int) T, np, c.off, lendable};
     };
+    S->choose = make_choose(w16_elems);
     S->lend_pct = pct_env != nullptr ? (int64_t) std::atoi(pct_env) : 90;
     S->lend_pct_fixed = pct_env != nullptr || mb_env != nullptr || !is_auto;
     S->mode = is_auto ? "auto, up to " + std::to_string(auto_max) : mode;
-    const auto pick = S->choose(S->lend_pct);
+    const int64_t w16_base = w16_elems;
+    auto pick = S->choose(S->lend_pct);
+    if (prefill_w16_cache_on() && exl3_ && n_parts_ == 1 && (has_kda || has_dsa || has_moe) && pick.chunk > 0) {
+        const int64_t w16_want = std::max<int64_t>(w16_elems, 4 * (int64_t) g.d_inner() * E);
+        if (w16_want > w16_elems) {
+            auto exp_choose = make_choose(w16_want);
+            const auto exp_pick = exp_choose(S->lend_pct);
+            if (exp_pick.chunk == pick.chunk && exp_pick.prestage == pick.prestage) {
+                w16_elems = w16_want;
+                S->choose = std::move(exp_choose);
+                pick = exp_pick;
+            }
+        }
+    }
     const int64_t T = pick.chunk;
     if (T == 0) {
         std::fprintf(stderr, "glm prefill: CUDA%d the expert pool (%lld slots a layer) can lend no prompt chunk "
@@ -1464,6 +1480,8 @@ bool Glm5Model::prefill_setup(std::string& err) {
     const auto pu = prefill_bytes_for((size_t) T);
     const size_t arena_bytes = pu.first + pu.second;
     S->w16_elems = w16_elems;
+    S->w16_base_elems = w16_base;
+    S->w16_max_elems = w16_elems;
     S->w32_elems = w32_elems;
     S->ws_bytes = ws_bytes;
     S->gbuf_bytes = gbuf;
@@ -1732,6 +1750,7 @@ bool Glm5Model::prefill_carve(int Tn, int64_t end) {
     const Glm5Geometry& g = g_;
     const size_t T = (size_t) Tn, E = (size_t) g.n_embd;
     S->sub = mixer_sub(T, g, S->has_kda, S->has_dsa, S->has_dense, S->has_moe, S->max_pools, S->sub_env);
+    S->w16_elems = (Tn > S->sub || Tn > S->sh_sub()) ? S->w16_max_elems : S->w16_base_elems;
     // KV streaming: the stage holds the positions up to the prompt's end (whole pages), not the whole context - at 1M
     // positions the whole one is 1 GB a part, which every prompt would take from the expert pool
     size_t stage = (size_t) kv_stage_bytes_;
@@ -2324,6 +2343,40 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
     const auto hgemm_q = [&](const WSlot& w, int N, int Kd, const uint16_t* X16, int ldx, float* Y, int ldy, int Tn,
                              float beta) {
         hgemm_q_buf(w, N, Kd, X16, ldx, Y, ldy, Tn, beta, S->w16, S->w16_elems);
+    };
+    const auto pre_cache_exl3 = [&](const WSlot* const* ws, const int* Ns, const int* Ks, int m,
+                                    const uint16_t** out_ptrs, uint16_t*& scr_ptr, int64_t& scr_elems) {
+        int64_t need_all = 0;
+        bool ok_exl3[8] = {};
+        int max_K = 128;
+        for (int i = 0; i < m; ++i) {
+            out_ptrs[i] = nullptr;
+            if (ws[i] != nullptr && ws[i]->q != nullptr && ws[i]->type == maya::kernels::exl3::kTypeEXL3 &&
+                Ns[i] % 128 == 0 && Ks[i] % 128 == 0) {
+                ok_exl3[i] = true;
+                need_all += (int64_t) Ns[i] * Ks[i];
+                max_K = std::max(max_K, Ks[i]);
+            }
+        }
+        const int64_t reserve = need_all <= S->w16_elems ? 0 : (int64_t) 128 * max_K;
+        int64_t off = 0;
+        for (int i = 0; i < m; ++i) {
+            if (!ok_exl3[i]) continue;
+            const int64_t sz = (int64_t) Ns[i] * Ks[i];
+            if (off + sz + reserve <= S->w16_elems) {
+                uint16_t* dst = S->w16 + off;
+                maya::kernels::exl3::reconstruct_rows(*(const maya::kernels::exl3::Mat*) ws[i]->q, dst, false, s);
+                out_ptrs[i] = dst;
+                off += sz;
+            }
+        }
+        scr_ptr = S->w16 + off;
+        scr_elems = S->w16_elems - off;
+    };
+    const auto hgemm_cached = [&](const uint16_t* pre_w, const WSlot& w, int N, int Kd, const uint16_t* X16, int ldx,
+                                  float* Y, int ldy, int tn_v, uint16_t* scr, int64_t scr_cap) {
+        if (pre_w != nullptr) hgemm_f16_pre(pre_w, N, Kd, X16, ldx, Y, ldy, tn_v, 0.0f);
+        else hgemm_q_buf(w, N, Kd, X16, ldx, Y, ldy, tn_v, 0.0f, scr, scr_cap);
     };
     // the mHC read half for the whole chunk: (write half of the previous block,) mix dots, gates, x / x16
     glmpf::Io pio{&g, s, S->blas, S->w16, S->w16_elems, S->w32, S->w32_elems, S->uni, S->dsa_keep, S->x, S->x16, S->mixer, S->R, T, p0, state_, &lay_, lat_q8_, (int64_t) S->max_pools, F->dsa.get(), false, S->sub};   // glm-dsa B9.6
@@ -2997,20 +3050,26 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
 
         // ---- the mixer, in sub-batches of S->sub tokens (the recurrences carry their state across)
         if (g.arch == GlmArch::GlmDsa && !Ly.recr) { pio.skip_output = skip_output; if (!glmpf::dsa_layer(pio, il, err)) return false; if (glmfast::prefill_submit()) glmfast::submit_queued(s); } else {   // glm-dsa B9.6 (+ Windows HIP's MAYA_GLM_PREFILL_FLUSH kick, as below)
-        // When a KDA chunk spans multiple sub-batches, pre-decode Ly.q (and Ly.k if w16 holds 3 matrices) once.
-        const int64_t kda_mat_elems = (int64_t) DI * E;
-        const bool kda_cache_q =
-            Ly.recr && T > S->sub && Ly.q.type == maya::kernels::exl3::kTypeEXL3 && S->w16_elems >= 2 * kda_mat_elems;
-        const bool kda_cache_k =
-            kda_cache_q && Ly.k.type == maya::kernels::exl3::kTypeEXL3 && S->w16_elems >= 3 * kda_mat_elems;
-        if (kda_cache_q)
-            maya::kernels::exl3::reconstruct_rows(*(const maya::kernels::exl3::Mat*) Ly.q.q, S->w16, false, s);
-        if (kda_cache_k)
-            maya::kernels::exl3::reconstruct_rows(*(const maya::kernels::exl3::Mat*) Ly.k.q, S->w16 + kda_mat_elems,
-                                                  false, s);
-        uint16_t* const kda_scratch =
-            S->w16 + (kda_cache_k ? 2 * kda_mat_elems : (kda_cache_q ? kda_mat_elems : 0));
-        const int64_t kda_scratch_elems = S->w16_elems - (kda_scratch - S->w16);
+        const bool w16_c = prefill_w16_cache_on() && T > S->sub;
+        const uint16_t* kda_pre[4] = {};
+        uint16_t* kda_scratch = S->w16;
+        int64_t kda_scratch_elems = S->w16_elems;
+        if (w16_c && Ly.recr) {
+            const WSlot* kws[4] = {&Ly.q, &Ly.k, &Ly.v, skip_output ? nullptr : &Ly.out};
+            const int kNs[4] = {DI, DI, DI, E};
+            const int kKs[4] = {E, E, E, DI};
+            pre_cache_exl3(kws, kNs, kKs, 4, kda_pre, kda_scratch, kda_scratch_elems);
+        }
+        const uint16_t* dsa_pre[5] = {};
+        uint16_t* dsa_scratch = S->w16;
+        int64_t dsa_scratch_elems = S->w16_elems;
+        if (w16_c && !Ly.recr) {
+            const WSlot* dws[5] = {&Ly.q_a, &Ly.kv_a, &Ly.q_b, Ly.idx_q_b_x.q != nullptr ? &Ly.idx_q_b_x : nullptr,
+                                   skip_output ? nullptr : &Ly.out};
+            const int dNs[5] = {g.q_lora, g.kv_lora, g.n_head * g.qk_nope, g.idx_heads * g.idx_key, E};
+            const int dKs[5] = {E, E, g.q_lora, g.q_lora, g.n_head * g.v_head};
+            pre_cache_exl3(dws, dNs, dKs, 5, dsa_pre, dsa_scratch, dsa_scratch_elems);
+        }
         for (int t0 = 0; t0 < T; t0 += S->sub) {
             const int tn = std::min(S->sub, T - t0);
             const float* xs = S->x + (size_t) t0 * E;
@@ -3019,15 +3078,9 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             if (Ly.recr) {
                 Carve c{S->uni};
                 KdaBufs B = carve_kda(c, (size_t) tn, g);
-                if (kda_cache_q)
-                    hgemm_f16_pre(S->w16, DI, E, x16, E, B.proj[0], DI, tn, 0.0f);
-                else
-                    hgemm_q(Ly.q, DI, E, x16, E, B.proj[0], DI, tn, 0.0f);
-                if (kda_cache_k)
-                    hgemm_f16_pre(S->w16 + kda_mat_elems, DI, E, x16, E, B.proj[1], DI, tn, 0.0f);
-                else
-                    hgemm_q_buf(Ly.k, DI, E, x16, E, B.proj[1], DI, tn, 0.0f, kda_scratch, kda_scratch_elems);
-                hgemm_q_buf(Ly.v, DI, E, x16, E, B.proj[2], DI, tn, 0.0f, kda_scratch, kda_scratch_elems);
+                hgemm_cached(kda_pre[0], Ly.q, DI, E, x16, E, B.proj[0], DI, tn, kda_scratch, kda_scratch_elems);
+                hgemm_cached(kda_pre[1], Ly.k, DI, E, x16, E, B.proj[1], DI, tn, kda_scratch, kda_scratch_elems);
+                hgemm_cached(kda_pre[2], Ly.v, DI, E, x16, E, B.proj[2], DI, tn, kda_scratch, kda_scratch_elems);
                 sgemm_bf16(Ly.f_a, HD, E, xs, E, B.fa, HD, tn, 1.0f);
                 sgemm_bf16(Ly.g_a, HD, E, xs, E, B.ga, HD, tn, 1.0f);
                 sgemm_bf16(Ly.beta, g.n_head, E, xs, E, B.beta, g.n_head, tn, 1.0f);
@@ -3096,14 +3149,14 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                                 Ly.ssm_norm, g.norm_eps, g.n_head, tn, B.out16, s);
                 }
                 S->mark("kda_rec", s);
-                if (!skip_output) hgemm_q_buf(Ly.out, E, DI, B.out16, DI, mixer, E, tn, 0.0f, kda_scratch, kda_scratch_elems);
+                if (!skip_output) hgemm_cached(kda_pre[3], Ly.out, E, DI, B.out16, DI, mixer, E, tn, kda_scratch, kda_scratch_elems);
             } else {
                 Carve c{S->uni};
                 DsaBufs B = carve_dsa(c, (size_t) tn, g, S->max_pools);
                 const int pt = (int) (p0 + t0);
                 const float prescale = 1.0f / std::sqrt((float) (g.idx_key * g.idx_heads));
-                hgemm_q(Ly.q_a, g.q_lora, E, x16, E, B.qr_raw, g.q_lora, tn, 0.0f);
-                hgemm_q(Ly.kv_a, g.kv_lora, E, x16, E, B.kv_raw, g.kv_lora, tn, 0.0f);
+                hgemm_cached(dsa_pre[0], Ly.q_a, g.q_lora, E, x16, E, B.qr_raw, g.q_lora, tn, dsa_scratch, dsa_scratch_elems);
+                hgemm_cached(dsa_pre[1], Ly.kv_a, g.kv_lora, E, x16, E, B.kv_raw, g.kv_lora, tn, dsa_scratch, dsa_scratch_elems);
                 sgemm_bf16(Ly.idx_k, g.idx_key, E, xs, E, B.ik_raw, g.idx_key, tn, 1.0f);
                 sgemm_bf16(Ly.idx_gate, g.idx_key, E, xs, E, B.ig_raw, g.idx_key, tn, 1.0f);
                 sgemm_bf16(Ly.idx_proj, g.idx_heads, E, xs, E, B.iw, g.idx_heads, tn, prescale);
@@ -3144,10 +3197,10 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                     gb::dsa_pool(state_ + dsa_ik_[(size_t) il], state_ + dsa_ig_[(size_t) il], Ly.ape,
                                  state_ + dsa_pool_[(size_t) il], g.idx_key, kp, pool_lo, pool_hi - pool_lo + 1, s,
                                  ik_ring_);
-                hgemm_q(Ly.q_b, g.n_head * g.qk_nope, g.q_lora, B.qr16, g.q_lora, B.q, g.n_head * g.qk_nope, tn, 0.0f);
+                hgemm_cached(dsa_pre[2], Ly.q_b, g.n_head * g.qk_nope, g.q_lora, B.qr16, g.q_lora, B.q, g.n_head * g.qk_nope, tn, dsa_scratch, dsa_scratch_elems);
                 if (Ly.idx_q_b_x.q != nullptr)   // an EXL3 pack quantizes it
-                    hgemm_q(Ly.idx_q_b_x, g.idx_heads * g.idx_key, g.q_lora, B.qr16, g.q_lora, B.iq,
-                            g.idx_heads * g.idx_key, tn, 0.0f);
+                    hgemm_cached(dsa_pre[3], Ly.idx_q_b_x, g.idx_heads * g.idx_key, g.q_lora, B.qr16, g.q_lora, B.iq,
+                                 g.idx_heads * g.idx_key, tn, dsa_scratch, dsa_scratch_elems);
                 else
                     sgemm_bf16(Ly.idx_q_b, g.idx_heads * g.idx_key, g.q_lora, B.qr, g.q_lora, B.iq,
                                g.idx_heads * g.idx_key, tn, 1.0f);
@@ -3231,7 +3284,8 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 gb::f32_to_f16(B.attn, B.attn16, (int64_t) tn * g.n_head * g.v_head, s);
                 if (g_.arch == GlmArch::GlmDsa) glmd::f16_guard_rows(B.attn, g.n_head * g.v_head, 0, 1, g.n_head * g.v_head, tn, B.attn16, s);   // glm-dsa B15.1
                 if (!skip_output)
-                    hgemm_q(Ly.out, E, g.n_head * g.v_head, B.attn16, g.n_head * g.v_head, mixer, E, tn, 0.0f);
+                    hgemm_cached(dsa_pre[4], Ly.out, E, g.n_head * g.v_head, B.attn16, g.n_head * g.v_head, mixer, E, tn,
+                                 dsa_scratch, dsa_scratch_elems);
                 if (t0 + tn == T) {
                     const std::string Ls = std::to_string(il);
                     dump_row("dsa_qr-" + Ls, B.qr, g.q_lora, tn - 1);
@@ -3317,14 +3371,25 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         Carve c{S->uni};
         MoeBufs M = carve_moe(c, (size_t) T, (size_t) S->sh_sub(), g);
         const int FF = g.n_ff_exp * g.n_shared, NE = g.n_expert, nff = g.n_ff_exp;
-        for (int t0 = 0, shs = S->sh_sub(); t0 < T; t0 += shs) {
+        const int shs = S->sh_sub();
+        const uint16_t* sh_pre[3] = {};
+        uint16_t* sh_scratch = S->w16;
+        int64_t sh_scratch_elems = S->w16_elems;
+        if (prefill_w16_cache_on() && T > shs) {
+            const WSlot* shws[3] = {&Ly.sh_gate, &Ly.sh_up, &Ly.sh_down};
+            const int shNs[3] = {FF, FF, E};
+            const int shKs[3] = {E, E, FF};
+            pre_cache_exl3(shws, shNs, shKs, 3, sh_pre, sh_scratch, sh_scratch_elems);
+        }
+        for (int t0 = 0; t0 < T; t0 += shs) {
             const int tn = std::min(shs, T - t0);
             const uint16_t* x16 = S->x16 + (size_t) t0 * E;
-            hgemm_q(Ly.sh_gate, FF, E, x16, E, M.sh_g, FF, tn, 0.0f);
-            hgemm_q(Ly.sh_up, FF, E, x16, E, M.sh_u, FF, tn, 0.0f);
+            hgemm_cached(sh_pre[0], Ly.sh_gate, FF, E, x16, E, M.sh_g, FF, tn, sh_scratch, sh_scratch_elems);
+            hgemm_cached(sh_pre[1], Ly.sh_up, FF, E, x16, E, M.sh_u, FF, tn, sh_scratch, sh_scratch_elems);
             gb::swiglu_f16(M.sh_g, M.sh_u, M.sh16, (int64_t) tn * FF, g.swiglu_shexp, s);
             if (g_.arch == GlmArch::GlmDsa) glmd::f16_guard_swiglu(M.sh_g, M.sh_u, FF, tn, g.swiglu_shexp, M.sh16, s);   // glm-dsa B15.1
-            hgemm_q(Ly.sh_down, E, FF, M.sh16, FF, S->ffn + (size_t) t0 * E, E, tn, 0.0f);
+            hgemm_cached(sh_pre[2], Ly.sh_down, E, FF, M.sh16, FF, S->ffn + (size_t) t0 * E, E, tn,
+                         sh_scratch, sh_scratch_elems);
         }
         S->mark("shexp", s);
         if (g.arch == GlmArch::GlmDsa) { if (!glmpf::route(pio, Ly.router_w, Ly.router_type, Ly.router_bias, M.logits, M.ids, M.rw, err)) return false; } else {   // glm-dsa B9.1: F32 router, HF norm
