@@ -45,9 +45,12 @@ enum {
     kRpMixOut = 4,
     kRpFfnHc = 5,
     kRpMoeRoute = 6,
-    kRpMoeGpu = 7,
-    kRpMoeCpu = 8,
-    kRpN = 9
+    kRpMoeRes = 7,
+    kRpMoeSh = 8,
+    kRpMoeFwait = 9,
+    kRpMoeGpu = 10,
+    kRpMoeCpu = 11,
+    kRpN = 12
 };
 
 bool rows_prof_on() {
@@ -65,7 +68,7 @@ struct RowsProf {
         double host_ms = 0, post_ms = 0;
         double hc = 0, kda_proj = 0, kda_rec = 0, kda_out = 0;
         double dsa_proj = 0, dsa_prep = 0, dsa_attn = 0;
-        double ffn_hc = 0, moe_route = 0, moe_gpu = 0, moe_cpu = 0, dense_ffn = 0;
+        double ffn_hc = 0, moe_route = 0, moe_res = 0, moe_sh = 0, moe_fwait = 0, moe_fet = 0, moe_gpu = 0, moe_cpu = 0, dense_ffn = 0;
     };
     std::mutex mu;
     Bucket b[kBuckets];
@@ -134,6 +137,12 @@ struct RowsProf {
             if (is_moe[il]) {
                 if (has_mark[il * kRpN + kRpMoeRoute]) {
                     bk.moe_route += el(il, kRpFfnHc, kRpMoeRoute);
+                    if (has_mark[il * kRpN + kRpMoeFwait]) {
+                        bk.moe_res += el(il, kRpMoeRoute, kRpMoeRes);
+                        bk.moe_sh += el(il, kRpMoeRes, kRpMoeSh);
+                        bk.moe_fwait += el(il, kRpMoeSh, kRpMoeFwait);
+                        bk.moe_fet += el(il, kRpMoeFwait, kRpMoeGpu);
+                    }
                     bk.moe_gpu += el(il, kRpMoeRoute, kRpMoeGpu);
                     bk.moe_cpu += el(il, kRpMoeGpu, kRpMoeCpu);
                 } else {
@@ -163,10 +172,10 @@ struct RowsProf {
                                 x.ffn_hc + x.moe_route + x.moe_gpu + x.moe_cpu + x.dense_ffn + x.post_ms) / d;
             std::fprintf(stderr,
                 "  %-9s steps=%4d avg_n=%.2f | gpu=%.2fms host=%.2fms | hc=%.2f kda(p=%.2f r=%.2f o=%.2f) "
-                "dsa(p=%.2f pr=%.2f a=%.2f) fhc=%.2f moe(rt=%.2f gpu=%.2f cpu=%.2f) dns=%.2f post=%.2f\n",
+                "dsa(p=%.2f pr=%.2f a=%.2f) fhc=%.2f moe(rt=%.2f gpu=%.2f[res=%.2f sh=%.2f fw=%.2f fet=%.2f] cpu=%.2f) dns=%.2f post=%.2f\n",
                 names[i], x.steps, (double) x.total_n / d, gpu, x.host_ms / d, x.hc / d,
                 x.kda_proj / d, x.kda_rec / d, x.kda_out / d, x.dsa_proj / d, x.dsa_prep / d, x.dsa_attn / d,
-                x.ffn_hc / d, x.moe_route / d, x.moe_gpu / d, x.moe_cpu / d, x.dense_ffn / d, x.post_ms / d);
+                x.ffn_hc / d, x.moe_route / d, x.moe_gpu / d, x.moe_res / d, x.moe_sh / d, x.moe_fwait / d, x.moe_fet / d, x.moe_cpu / d, x.dense_ffn / d, x.post_ms / d);
         }
     }
 };
@@ -1194,6 +1203,7 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err, bool early_sh)
                 err = "glm rows: the grouped EXL3 resident experts";
                 return false;
             }
+            if (rows_prof_on()) rows_prof().mark(il, kRpMoeRes, s);
             if (early_sh) {
                 gf::MvJob shj[2] = {
                     {Ly.sh_gate.q, S->xq, S->x, S->sh_g, nullptr, 1.0f, Ly.sh_gate.type, E, FFs},
@@ -1213,7 +1223,9 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err, bool early_sh)
                     xa.sh_out = W.sh_out;
                 }
             }
+            if (rows_prof_on()) rows_prof().mark(il, kRpMoeSh, s);
             cudaStreamWaitEvent(s, W.ev_fetched, 0);
+            if (rows_prof_on()) rows_prof().mark(il, kRpMoeFwait, s);
             xa.grp_ptr = W.grp_ptr2;
             xa.grp_start = W.grp_start2;
             xa.grp_ent = W.grp_ent2;
