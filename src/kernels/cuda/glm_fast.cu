@@ -1777,14 +1777,16 @@ __global__ void __launch_bounds__(MMA_W * 32) mvc_mma_q4_K(const MAYA_GRID_CONST
     const block_q4_K* wb = (const block_q4_K*) ((const uint8_t*) J.w + (size_t) min(row0 + g + 8, J.n_out - 1) * rb);
     const uint8_t* xq = (const uint8_t*) J.xq;
     // this lane's columns: g for the B fragment, 2 tig and 2 tig + 1 for its sums (a padding column re-reads the last)
-    const block_q8_1* xg[NT];
-    const block_q8_1* xs0[NT];
-    const block_q8_1* xs1[NT];
+    const block_q8_1* xg[NT <= 2 ? NT : 1];
+    const block_q8_1* xs0[NT <= 2 ? NT : 1];
+    const block_q8_1* xs1[NT <= 2 ? NT : 1];
+    if constexpr (NT <= 2) {
 #pragma unroll
-    for (int t = 0; t < NT; ++t) {
-        xg[t] = (const block_q8_1*) (xq + (int64_t) min(8 * t + g, ncol - 1) * J.xq_cstride);
-        xs0[t] = (const block_q8_1*) (xq + (int64_t) min(8 * t + 2 * tig, ncol - 1) * J.xq_cstride);
-        xs1[t] = (const block_q8_1*) (xq + (int64_t) min(8 * t + 2 * tig + 1, ncol - 1) * J.xq_cstride);
+        for (int t = 0; t < NT; ++t) {
+            xg[t] = (const block_q8_1*) (xq + (int64_t) min(8 * t + g, ncol - 1) * J.xq_cstride);
+            xs0[t] = (const block_q8_1*) (xq + (int64_t) min(8 * t + 2 * tig, ncol - 1) * J.xq_cstride);
+            xs1[t] = (const block_q8_1*) (xq + (int64_t) min(8 * t + 2 * tig + 1, ncol - 1) * J.xq_cstride);
+        }
     }
     float acc[NT][4];
 #pragma unroll
@@ -1817,7 +1819,21 @@ __global__ void __launch_bounds__(MMA_W * 32) mvc_mma_q4_K(const MAYA_GRID_CONST
 #pragma unroll
             for (int t = 0; t < NT; ++t) {
                 if constexpr (NT > 1) { if (t >= ntiles) break; }
-                const block_q8_1* xb = xg[t] + kb * 8 + j;
+                const block_q8_1* xb;
+                float d0, d1;
+                if constexpr (NT <= 2) {
+                    xb = xg[t] + kb * 8 + j;
+                    d0 = __low2float(xs0[t][kb * 8 + j].ds);
+                    d1 = __low2float(xs1[t][kb * 8 + j].ds);
+                } else {
+                    const int64_t cs = J.xq_cstride;
+                    const int off_blk = kb * 8 + j;
+                    xb = (const block_q8_1*) (xq + (int64_t) min(8 * t + g, ncol - 1) * cs) + off_blk;
+                    d0 = __low2float(
+                        ((const block_q8_1*) (xq + (int64_t) min(8 * t + 2 * tig, ncol - 1) * cs) + off_blk)->ds);
+                    d1 = __low2float(
+                        ((const block_q8_1*) (xq + (int64_t) min(8 * t + 2 * tig + 1, ncol - 1) * cs) + off_blk)->ds);
+                }
                 const int b0 = ((const int*) xb->qs)[2 * tig], b1 = ((const int*) xb->qs)[2 * tig + 1];
                 int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
                 asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
@@ -1831,7 +1847,6 @@ __global__ void __launch_bounds__(MMA_W * 32) mvc_mma_q4_K(const MAYA_GRID_CONST
                 sq += __shfl_xor_sync(0xffffffffu, sq, 1);
                 sq += __shfl_xor_sync(0xffffffffu, sq, 2);
                 const float s0 = (float) __shfl_sync(0xffffffffu, sq, 8 * tig), s1 = (float) __shfl_sync(0xffffffffu, sq, 8 * tig + 4);
-                const float d0 = __low2float(xs0[t][kb * 8 + j].ds), d1 = __low2float(xs1[t][kb * 8 + j].ds);
                 acc[t][0] += d0 * (fa * (float) c0 - ma * s0);
                 acc[t][1] += d1 * (fa * (float) c1 - ma * s1);
                 acc[t][2] += d0 * (fb * (float) c2 - mb * s0);
@@ -8000,6 +8015,70 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
         mv_kernel<<<acc, 256, 0, s>>>(b);
     }
     launch_check("mv");
+    return true;
+}
+
+bool mv_wide(const MvJob* jobs, int n, cudaStream_t s) {
+    if (n <= 0 || n > kMaxMvJobs) return false;
+    for (int i = 0; i < n; ++i)
+        if (jobs[i].ncol < 1 || jobs[i].ncol > 64) {
+            std::fprintf(stderr, "glm_fast mv_wide: %d columns (1..64)\n", jobs[i].ncol);
+            return false;
+        }
+    for (int i = 0; i < n; ++i)
+        if (!mv_type_ok(jobs[i].type)) {
+            std::fprintf(stderr, "glm_fast mv_wide: type %d unsupported\n", jobs[i].type);
+            return false;
+        }
+    if (!mv_inputs_ok(jobs, n, "mv_wide")) return false;
+    if (!ext_mv_shape_ok(jobs, n, 1)) return false;
+    bool done[kMaxMvJobs] = {};
+    if (!exl3_jobs(jobs, n, 0, done, s)) return false;
+#if !defined(MAYA_USE_HIP)
+    static const bool tiled = [] {
+        const char* v = getenv("MAYA_GLM_MV_TILED");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    if (tiled && mma_arch()) {
+        MvBatch b{};
+        b.skip = g_skip;
+        int acc = 0, m = 0, max_nc = 0;
+        for (int i = 0; i < n; ++i)
+            if (!done[i] && jobs[i].approx && jobs[i].type == 12 && jobs[i].ncol >= 5 && jobs[i].n_in % 256 == 0) {
+                b.j[m] = jobs[i];
+                max_nc = max_nc > jobs[i].ncol ? max_nc : jobs[i].ncol;
+                acc += (jobs[i].n_out + 15) / 16;
+                b.blk_end[m++] = acc;
+                done[i] = true;
+            }
+        if (m > 0) {
+            b.n = m;
+            if (max_nc <= 8) mvc_mma_q4_K<1><<<acc, MMA_W * 32, 0, s>>>(b);
+            else if (max_nc <= 16) mvc_mma_q4_K<2><<<acc, MMA_W * 32, 0, s>>>(b);
+            else if (max_nc <= 32) mvc_mma_q4_K<4><<<acc, MMA_W * 32, 0, s>>>(b);
+            else mvc_mma_q4_K<8><<<acc, MMA_W * 32, 0, s>>>(b);
+            launch_check("mvc_mma_q4_K_wide");
+        }
+    }
+#endif
+    int rem_max = 0;
+    for (int i = 0; i < n; ++i)
+        if (!done[i]) rem_max = std::max(rem_max, jobs[i].ncol);
+    for (int base = 0; base < rem_max; base += kMaxMvCols) {
+        MvJob sub[kMaxMvJobs];
+        int ns = 0;
+        for (int i = 0; i < n; ++i) {
+            if (done[i] || base >= jobs[i].ncol) continue;
+            MvJob j = jobs[i];
+            const int c = std::min(kMaxMvCols, j.ncol - base);
+            if (j.xq != nullptr) j.xq = (const uint8_t*) j.xq + (int64_t) base * j.xq_cstride;
+            if (j.xf != nullptr) j.xf = j.xf + (int64_t) base * j.xf_cstride;
+            j.y = j.y + (int64_t) base * j.y_cstride;
+            j.ncol = c;
+            sub[ns++] = j;
+        }
+        if (ns > 0 && !mv(sub, ns, s)) return false;
+    }
     return true;
 }
 

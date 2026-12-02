@@ -93,6 +93,11 @@ public:
                       float p_cum = 0.0f);
     bool draft_collect(std::vector<int32_t>& out, std::string& err, bool sync, std::vector<float>* conf = nullptr,
                        int n_min = 0, float p_cum = 0.0f);
+    /// Batched drafting for `n_conv` slots (2..8) in one shared-weight forward pass (MAYA_GLM_MULTI_DFLASH_BATCH=1).
+    /// Fills `out[c * stride ..]` with accepted-confidence drafts (up to `nd[c]` and `stride`, padded with -1).
+    bool draft_batch(const int* slots, const int32_t* anchors, const int64_t* n_pasts, const int* nd, int n_conv,
+                     float p_min, const WSlot& head, const uint8_t* emb, int emb_type, int stride, int32_t* out,
+                     cudaStream_t s, std::string& err);
     bool draft_head_timed() const;
     /// The target's head split for the drafts' head (Glm5Model::head_split_link): its columns [0, c0) here (`lo`) and
     /// [c0, vocab) on device `hdev` (`hi`, on its stream `hs`) at once, each side its own slices' top-k candidates,

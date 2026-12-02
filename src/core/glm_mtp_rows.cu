@@ -1288,9 +1288,14 @@ bool Glm5Model::mtpw_dflash_inject_and_draft(const int* seqs, const int* counts,
     cudaSetDevice(dev_);
     cudaStream_t s = fast_->cs;
     for (int i = 0; i < n * stride; ++i) out[i] = -1;
-    std::vector<int32_t> tmp;
-    bool pending[gf::kMaxMvNt] = {};
-    bool any_pending = false;
+    static const bool df_batch_on = [] {
+        const char* v = getenv("MAYA_GLM_MULTI_DFLASH_BATCH");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    int act_idx[gf::kMaxMvNt], act_slots[gf::kMaxMvNt], act_nd[gf::kMaxMvNt];
+    int32_t act_anc[gf::kMaxMvNt];
+    int64_t act_np[gf::kMaxMvNt];
+    int n_act = 0;
     for (int c = 0, row = 0; c < n; row += counts[c], ++c) {
         const int sq = seqs[c];
         spec_steps_ += (uint64_t) (counts[c] - 1);
@@ -1305,17 +1310,42 @@ bool Glm5Model::mtpw_dflash_inject_and_draft(const int* seqs, const int* counts,
             if (!D.inject_feat(M->df_cap + (size_t) row * (size_t) K * E, p0, keep[c], s, err)) return false;
         }
         if (nd[c] > 0) {
-            if (!D.draft_start(last[c], p0 + keep[c], D.block() - 1, pm, head, pack_emb_src_, pack_emb_type_, s, err))
-                return false;
-            if (D.draft_head_timed()) {
-                tmp.clear();
-                if (!D.draft_collect(tmp, err, true)) return false;
-                const int take = std::min({(int) tmp.size(), nd[c], stride});
-                for (int j = 0; j < take; ++j) out[(size_t) c * stride + (size_t) j] = tmp[(size_t) j];
-            } else {
-                pending[c] = true;
-                any_pending = true;
-            }
+            act_idx[n_act] = c;
+            act_slots[n_act] = sq;
+            act_anc[n_act] = last[c];
+            act_np[n_act] = p0 + keep[c];
+            act_nd[n_act] = nd[c];
+            ++n_act;
+        }
+    }
+    if (df_batch_on && n_act >= 2) {
+        std::vector<int32_t> bout((size_t) n_act * stride, -1);
+        if (!D.draft_batch(act_slots, act_anc, act_np, act_nd, n_act, pm, head, pack_emb_src_, pack_emb_type_, stride,
+                           bout.data(), s, err))
+            return false;
+        for (int a = 0; a < n_act; ++a) {
+            const int c = act_idx[a];
+            for (int j = 0; j < stride; ++j)
+                out[(size_t) c * stride + (size_t) j] = bout[(size_t) a * stride + (size_t) j];
+        }
+        return true;
+    }
+    std::vector<int32_t> tmp;
+    bool pending[gf::kMaxMvNt] = {};
+    bool any_pending = false;
+    for (int a = 0; a < n_act; ++a) {
+        const int c = act_idx[a];
+        D.select_slot(act_slots[a]);
+        if (!D.draft_start(act_anc[a], act_np[a], D.block() - 1, pm, head, pack_emb_src_, pack_emb_type_, s, err))
+            return false;
+        if (D.draft_head_timed()) {
+            tmp.clear();
+            if (!D.draft_collect(tmp, err, true)) return false;
+            const int take = std::min({(int) tmp.size(), act_nd[a], stride});
+            for (int j = 0; j < take; ++j) out[(size_t) c * stride + (size_t) j] = tmp[(size_t) j];
+        } else {
+            pending[c] = true;
+            any_pending = true;
         }
     }
     if (any_pending) {

@@ -162,6 +162,17 @@ struct DraftDyn {
     int32_t splits;
 };
 
+struct BatchSlotMeta {
+    const __half* Kr;
+    const __half* Vr;
+    const long long* kv_pos;
+    int64_t n_past;
+    int per_split;
+    int splits;
+    int anchor;
+    int pad;
+};
+
 // ---- the trunk side: a pass's rows -> the mean of their hc streams (the drafter's feature of that layer)
 __global__ void hc_mean_kernel(const float* __restrict__ R, int hc, int E, float* __restrict__ out) {
     const int t = blockIdx.x;
@@ -213,6 +224,27 @@ __global__ void rms_rows_q8_1_kernel(const float* __restrict__ x, int ldx, const
     for (int base = wid * 32; base < n; base += nw * 32) {
         const int idx = base + lane;
         const float v = xr[idx] * r * w[idx];
+        if (yr != nullptr) yr[idx] = v;
+        dflash_q8_1_store_warp(v, yqr + base / 32, lane);
+    }
+}
+
+// batched tail norm + q8_1 skipping row 0 (anchor) of each conversation's B-row block: grid G * (B - 1), 256 threads
+__global__ void rms_rows_skip0_q8_1_batch_kernel(const float* __restrict__ h, int n, int B,
+                                                 const float* __restrict__ w, float eps, int E,
+                                                 float* __restrict__ y, BlkQ8_1* __restrict__ yq) {
+    __shared__ float red[32];
+    const int r = blockIdx.x, c = r / n, j = r % n, src_row = c * B + 1 + j;
+    const float* xr = h + (size_t) src_row * E;
+    float* yr = y != nullptr ? y + (size_t) r * E : nullptr;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < E; i += blockDim.x) ss += xr[i] * xr[i];
+    const float sc = rsqrtf(block_sum(ss, red) / (float) E + eps);
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    BlkQ8_1* yqr = yq + (size_t) r * (E / 32);
+    for (int base = wid * 32; base < E; base += nw * 32) {
+        const int idx = base + lane;
+        const float v = xr[idx] * sc * w[idx];
         if (yr != nullptr) yr[idx] = v;
         dflash_q8_1_store_warp(v, yqr + base / 32, lane);
     }
@@ -295,6 +327,54 @@ __global__ void conv_add_kernel(const float* __restrict__ x, const float* __rest
     for (int tap = 0; tap < taps && tap <= t; ++tap)
         acc += (ct[tap * ng + e / group] + bs[(size_t) tap * E + e]) * x[(size_t) (t - tap) * E + e];
     h[(size_t) t * E + e] += acc;
+}
+
+// batched qk_norm_rope across G conversations of B rows: grid (n_head + n_kv, G * B), kHeadDim / 2 threads
+__global__ void qk_norm_rope_batch_kernel(float* __restrict__ q, int n_head, const float* __restrict__ qw,
+                                          float* __restrict__ k, int n_kv, const float* __restrict__ kw,
+                                          float eps, int B, float theta_base,
+                                          const BatchSlotMeta* __restrict__ meta) {
+    __shared__ float red[32];
+    const bool is_q = (int) blockIdx.x < n_head;
+    const int h = is_q ? (int) blockIdx.x : (int) blockIdx.x - n_head;
+    const int nh = is_q ? n_head : n_kv, row = blockIdx.y, c = row / B, b = row % B, j = threadIdx.x;
+    const int64_t p0 = meta[c].n_past;
+    float* p = (is_q ? q : k) + ((size_t) row * nh + h) * kHeadDim;
+    const float* w = is_q ? qw : kw;
+    const float x0 = p[j], x1 = p[j + kHeadDim / 2];
+    const float r = rsqrtf(block_sum(x0 * x0 + x1 * x1, red) / (float) kHeadDim + eps);
+    const float a = x0 * r * w[j], b2 = x1 * r * w[j + kHeadDim / 2];
+    const float theta = (float) (p0 + b) * powf(theta_base, -2.0f * (float) j / (float) kHeadDim);
+    float sn, cs;
+    sincosf(theta, &sn, &cs);
+    p[j] = a * cs - b2 * sn;
+    p[j + kHeadDim / 2] = a * sn + b2 * cs;
+}
+
+// batched conv (side 0) + q8_1 with per-conversation B-row boundary reset: grid (E / 256, G * B), 256 threads
+__global__ void conv_q8_1_batch_kernel(const float* __restrict__ x, const float* __restrict__ c, int ldc,
+                                       const float* __restrict__ base, int E, int taps, int group, int B,
+                                       float* __restrict__ out, BlkQ8_1* __restrict__ yq) {
+    const int row = blockIdx.y, b = row % B, e = blockIdx.x * 256 + threadIdx.x, ng = E / group;
+    const float* ct = c + (size_t) row * ldc;
+    float acc = 0.0f;
+    for (int tap = 0; tap < taps && tap <= b; ++tap)
+        acc += (ct[tap * ng + e / group] + base[(size_t) tap * E + e]) * x[(size_t) (row - tap) * E + e];
+    if (out != nullptr) out[(size_t) row * E + e] = acc;
+    dflash_q8_1_store_warp(acc, yq + (size_t) row * (E / 32) + blockIdx.x * 8 + (threadIdx.x >> 5), threadIdx.x & 31);
+}
+
+// batched conv (side 1) + add with per-conversation B-row boundary reset: grid (E / 256, G * B), 256 threads
+__global__ void conv_add_batch_kernel(const float* __restrict__ x, const float* __restrict__ c, int ldc,
+                                      const float* __restrict__ base, int E, int taps, int group, int B,
+                                      float* __restrict__ h) {
+    const int row = blockIdx.y, b = row % B, e = blockIdx.x * 256 + threadIdx.x, ng = E / group;
+    const float* ct = c + (size_t) row * ldc + (size_t) taps * ng;
+    const float* bs = base + (size_t) taps * E;
+    float acc = 0.0f;
+    for (int tap = 0; tap < taps && tap <= b; ++tap)
+        acc += (ct[tap * ng + e / group] + bs[(size_t) tap * E + e]) * x[(size_t) (row - tap) * E + e];
+    h[(size_t) row * E + e] += acc;
 }
 
 __global__ void add_kernel(float* __restrict__ h, const float* __restrict__ a, int n) {
@@ -604,6 +684,177 @@ __global__ void attn_merge_kernel(const float* __restrict__ part, int splits, in
     if (aq != nullptr) dflash_q8_1_store_warp(v, aq + ((size_t) i * n_head + h) * (kHeadDim / 32) + (d >> 5), d & 31);
 }
 
+// batched split attention across G slots: grid (n_kv, max_splits, G), 256 threads
+__global__ void __launch_bounds__(256) attn_split_batch_kernel(
+    const float* __restrict__ Q_all, size_t q_stride, const float* __restrict__ Kb_all, size_t kv_bstride,
+    const float* __restrict__ Vb_all, size_t lay_off, int rows, int n_head, int n_kv, int ring, int window, float scale,
+    float* __restrict__ part_all, size_t part_stride, const BatchSlotMeta* __restrict__ meta) {
+    const int c = blockIdx.z;
+    const BatchSlotMeta& M = meta[c];
+    if ((int) blockIdx.y >= M.splits) return;
+    const int64_t np = M.n_past;
+    const int ps = M.per_split;
+    const __half* __restrict__ Kr = M.Kr + lay_off;
+    const __half* __restrict__ Vr = M.Vr + lay_off;
+    const long long* __restrict__ kv_pos = M.kv_pos;
+    const float* __restrict__ Q = Q_all + (size_t) c * q_stride;
+    const float* __restrict__ Kb = Kb_all + (size_t) c * kv_bstride;
+    const float* __restrict__ Vb = Vb_all + (size_t) c * kv_bstride;
+    float* __restrict__ part = part_all + (size_t) c * part_stride;
+    __shared__ float qs[kAttnQ * (kHeadDim + 1)];
+    __shared__ float ks[kAttnKeys * (kHeadDim + 1)];
+    __shared__ __align__(16) float vs[kAttnKeys * kHeadDim];
+    __shared__ float sc[kAttnQ * kAttnKeys];
+    __shared__ float mrun[kAttnQ], lrun[kAttnQ], corr[kAttnQ];
+    __shared__ long long kp[kAttnKeys];
+    __shared__ int kslot[kAttnKeys];
+    const int t = threadIdx.x, kvh = blockIdx.x, G = n_head / n_kv, nq = G * rows, kvd = n_kv * kHeadDim;
+    const int64_t lo0 = np - window + 1 > 0 ? np - window + 1 : 0;
+    const int nc = np > lo0 ? (int) (np - lo0) : 0, nk = nc + rows;
+    const int k0 = blockIdx.y * ps, k1 = min(nk, k0 + ps);
+    for (int e = t; e < kAttnQ * kHeadDim; e += blockDim.x) {
+        const int q = e / kHeadDim, d = e % kHeadDim;
+        qs[q * (kHeadDim + 1) + d] =
+            q < nq ? Q[((size_t) (q % rows) * n_head + kvh * G + q / rows) * kHeadDim + d] : 0.0f;
+    }
+    if (t < kAttnQ) {
+        mrun[t] = -INFINITY;
+        lrun[t] = 0.0f;
+    }
+    const int d = t & (kHeadDim - 1), qh = t >> 7;
+    const int j = t & (kAttnKeys - 1);
+    float acc[16];
+#pragma unroll
+    for (int r = 0; r < 16; ++r) acc[r] = 0.0f;
+    for (int c0 = k0; c0 < k1; c0 += kAttnKeys) {
+        __syncthreads();
+        if (t < kAttnKeys) {
+            const int k = c0 + t;
+            long long pos = -2;
+            int slot = -2;
+            if (k < k1 && k >= nc) {
+                pos = -1;
+                slot = c0 + t - nc;
+            } else if (k < k1) {
+                const int64_t p = lo0 + k;
+                const int sl = (int) (p % ring);
+                if (kv_pos[sl] == (long long) p) {
+                    pos = (long long) p;
+                    slot = sl;
+                }
+            }
+            kp[t] = pos;
+            kslot[t] = slot;
+        }
+        __syncthreads();
+        static_assert(kAttnKeys * kHeadDim == 256 * 8, "attn_split vectorized load assumes 256*8 elements");
+        {
+            const int jj = t >> 4, dd = (t & 15) << 3;
+            const long long pos = kp[jj];
+            const int sl = kslot[jj];
+            float kv[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            float vv[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            if (pos >= 0) {
+                const size_t off = (size_t) sl * kvd + (size_t) kvh * kHeadDim + dd;
+                const uint4 kr4 = *reinterpret_cast<const uint4*>(Kr + off);
+                const uint4 vr4 = *reinterpret_cast<const uint4*>(Vr + off);
+                const __half2* kh = reinterpret_cast<const __half2*>(&kr4);
+                const __half2* vh = reinterpret_cast<const __half2*>(&vr4);
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    const float2 kf = __half22float2(kh[u]);
+                    const float2 vf = __half22float2(vh[u]);
+                    kv[2 * u] = kf.x;
+                    kv[2 * u + 1] = kf.y;
+                    vv[2 * u] = vf.x;
+                    vv[2 * u + 1] = vf.y;
+                }
+            } else if (pos == -1) {
+                const size_t off = (size_t) sl * kvd + (size_t) kvh * kHeadDim + dd;
+                const float4 kf0 = *reinterpret_cast<const float4*>(Kb + off);
+                const float4 kf1 = *reinterpret_cast<const float4*>(Kb + off + 4);
+                const float4 vf0 = *reinterpret_cast<const float4*>(Vb + off);
+                const float4 vf1 = *reinterpret_cast<const float4*>(Vb + off + 4);
+                kv[0] = kf0.x; kv[1] = kf0.y; kv[2] = kf0.z; kv[3] = kf0.w;
+                kv[4] = kf1.x; kv[5] = kf1.y; kv[6] = kf1.z; kv[7] = kf1.w;
+                vv[0] = vf0.x; vv[1] = vf0.y; vv[2] = vf0.z; vv[3] = vf0.w;
+                vv[4] = vf1.x; vv[5] = vf1.y; vv[6] = vf1.z; vv[7] = vf1.w;
+            }
+            float* kdst = ks + jj * (kHeadDim + 1) + dd;
+            float* vdst = vs + jj * kHeadDim + dd;
+#pragma unroll
+            for (int u = 0; u < 8; ++u) kdst[u] = kv[u];
+            *reinterpret_cast<float4*>(vdst) = make_float4(vv[0], vv[1], vv[2], vv[3]);
+            *reinterpret_cast<float4*>(vdst + 4) = make_float4(vv[4], vv[5], vv[6], vv[7]);
+        }
+        __syncthreads();
+        const long long pos = kp[j];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int q = (t >> 4) + 16 * r;
+            float sv = -INFINITY;
+            if (q < nq && pos != -2 && (pos == -1 || pos >= np + q % rows - window + 1)) {
+                float a = 0.0f;
+#pragma unroll 8
+                for (int e = 0; e < kHeadDim; ++e) a += qs[q * (kHeadDim + 1) + e] * ks[j * (kHeadDim + 1) + e];
+                sv = a * scale;
+            }
+            const float mo = mrun[q];
+            const float mn = fmaxf(mo, half_warp_max(sv));
+            const float pw = sv == -INFINITY ? 0.0f : __expf(sv - mn);
+            sc[q * kAttnKeys + j] = pw;
+            const float ps2 = half_warp_sum(pw);
+            __syncwarp();
+            if (j == 0) {
+                const float cf = mo == -INFINITY ? 0.0f : __expf(mo - mn);
+                corr[q] = cf;
+                lrun[q] = lrun[q] * cf + ps2;
+                mrun[q] = mn;
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            const int q = qh * 16 + r;
+            float a = acc[r] * corr[q];
+#pragma unroll
+            for (int k = 0; k < kAttnKeys; ++k) a += sc[q * kAttnKeys + k] * vs[k * kHeadDim + d];
+            acc[r] = a;
+        }
+    }
+    __syncthreads();
+    float* P = part + ((size_t) blockIdx.y * n_kv + kvh) * kAttnQ * kAttnPart;
+#pragma unroll
+    for (int r = 0; r < 16; ++r) P[(size_t) (qh * 16 + r) * kAttnPart + 2 + d] = acc[r];
+    if (t < kAttnQ) {
+        P[(size_t) t * kAttnPart] = mrun[t];
+        P[(size_t) t * kAttnPart + 1] = lrun[t];
+    }
+}
+
+// batched split attention merge across G * rows: grid (n_head, G * rows), kHeadDim threads
+__global__ void attn_merge_batch_kernel(const float* __restrict__ part_all, size_t part_stride, int rows, int n_head,
+                                        int n_kv, float* __restrict__ out, BlkQ8_1* __restrict__ aq,
+                                        const BatchSlotMeta* __restrict__ meta) {
+    const int h = blockIdx.x, row = blockIdx.y, c = row / rows, i = row % rows, d = threadIdx.x, G = n_head / n_kv;
+    const int kvh = h / G, q = (h % G) * rows + i, ns = meta[c].splits;
+    const float* part = part_all + (size_t) c * part_stride;
+    float M = -INFINITY;
+    for (int s = 0; s < ns; ++s) M = fmaxf(M, part[(((size_t) s * n_kv + kvh) * kAttnQ + q) * kAttnPart]);
+    float L = 0.0f, a = 0.0f;
+    if (M != -INFINITY)
+        for (int s = 0; s < ns; ++s) {
+            const float* P = part + (((size_t) s * n_kv + kvh) * kAttnQ + q) * kAttnPart;
+            if (P[0] == -INFINITY) continue;
+            const float f = __expf(P[0] - M);
+            L += f * P[1];
+            a += f * P[2 + d];
+        }
+    const float v = L > 0.0f ? a / L : 0.0f;
+    if (out != nullptr) out[((size_t) row * n_head + h) * kHeadDim + d] = v;
+    if (aq != nullptr) dflash_q8_1_store_warp(v, aq + ((size_t) row * n_head + h) * (kHeadDim / 32) + (d >> 5), d & 31);
+}
+
 // the top k of each row (descending; ties by the lower id) in two steps: each of kTopKSlices blocks takes a slice
 // of the row (in shared memory) and finds the slice's top k - k rounds of a block-wide arg-max under the last pick -
 // then one warp a row takes the top k of the slices' candidates the same way.  The same picks as one block over the
@@ -807,6 +1058,48 @@ __global__ void walk_kernel(const int* __restrict__ cand, const float* __restric
     }
 }
 
+// batched selector greedy walk across G conversations: grid G, `rank` threads
+__global__ void walk_batch_kernel(const int* __restrict__ cand_all, const float* __restrict__ lg_all,
+                                  const float* __restrict__ gate_all, int k, int rank,
+                                  const uint8_t* __restrict__ prev_tab, const uint8_t* __restrict__ next_tab,
+                                  int tab_type, int n, int* __restrict__ tok_all, float* __restrict__ conf_all,
+                                  const BatchSlotMeta* __restrict__ meta) {
+    __shared__ float as[1024];
+    __shared__ float s[kTopKMax];
+    __shared__ int pred;
+    const int c_slot = blockIdx.x, r = threadIdx.x, lane = r & 31, w = r >> 5, nw = (int) (blockDim.x >> 5);
+    const int* cand = cand_all + (size_t) c_slot * n * k;
+    const float* lg = lg_all + (size_t) c_slot * n * k;
+    const float* gate = gate_all + (size_t) c_slot * n * rank;
+    int* tok = tok_all + (size_t) c_slot * n;
+    float* conf = conf_all + (size_t) c_slot * n;
+    if (r == 0) pred = meta[c_slot].anchor;
+    __syncthreads();
+    for (int i = 0; i < n; ++i) {
+        as[r] = tab_at(prev_tab, tab_type, rank, pred, r) * gate[(size_t) i * rank + r];
+        __syncthreads();
+        for (int j = w; j < k; j += nw) {
+            const int cd = cand[(size_t) i * k + j];
+            float t = 0.0f;
+            for (int e = lane; e < rank; e += 32) t += as[e] * tab_at(next_tab, tab_type, rank, cd, e);
+            t = warp_sum(t);
+            if (lane == 0) s[j] = lg[(size_t) i * k + j] + t;
+        }
+        __syncthreads();
+        if (r == 0) {
+            int b = 0;
+            for (int j = 1; j < k; ++j)
+                if (s[j] > s[b]) b = j;
+            float z = 0.0f;
+            for (int j = 0; j < k; ++j) z += __expf(s[j] - s[b]);
+            tok[i] = cand[(size_t) i * k + b];
+            conf[i] = z > 0.0f ? 1.0f / z : 0.0f;
+            pred = tok[i];
+        }
+        __syncthreads();
+    }
+}
+
 // MAYA_GLM_DFLASH_DUMP=<dir> (debug): a draft's first layer, stage by stage, as <dir>/<name>.f32 (synchronous)
 void dump(const char* name, const float* dev, size_t n, cudaStream_t s) {
     static const char* dir = getenv("MAYA_GLM_DFLASH_DUMP");
@@ -945,6 +1238,21 @@ struct GlmDflash::Impl {
         void* cand_h = nullptr;
         cudaEvent_t ev_x = nullptr, ev_c = nullptr;
     } hs;
+    // batched multi-slot drafting workspace (allocated on demand inside ensure_slots when n_slots > 1)
+    int bmax_g = 0;
+    void* bbuf = nullptr;
+    size_t bbuf_bytes = 0;
+    float *bh = nullptr, *bx = nullptr, *bxc = nullptr, *bo = nullptr, *bcbuf = nullptr;
+    float *bq = nullptr, *bkb = nullptr, *bvb = nullptr, *ba = nullptr;
+    float *bgt = nullptr, *bup = nullptr, *bact = nullptr, *blogits = nullptr, *bsg = nullptr;
+    void *bxq = nullptr, *baq = nullptr, *bactq = nullptr;
+    float *bsel_lg = nullptr, *bpart_lg = nullptr, *bconf = nullptr, *battn_part = nullptr;
+    int *bsel_id = nullptr, *bpart_id = nullptr, *btok = nullptr;
+    BatchSlotMeta* bmeta_d = nullptr;
+    float *bemb_h = nullptr, *bconf_h = nullptr;
+    int* btok_h = nullptr;
+    BatchSlotMeta* bmeta_h = nullptr;
+    cudaEvent_t bemb_ev = nullptr;
 
     size_t q8(int n) const { return (size_t) n / 32 * 36; }
 };
@@ -990,6 +1298,12 @@ GlmDflash::~GlmDflash() {
 #endif
     for (cudaEvent_t e : d_->head_ev)
         if (e) cudaEventDestroy(e);
+    if (d_->bbuf) cudaFree(d_->bbuf);
+    if (d_->bemb_h) cudaFreeHost(d_->bemb_h);
+    if (d_->bconf_h) cudaFreeHost(d_->bconf_h);
+    if (d_->btok_h) cudaFreeHost(d_->btok_h);
+    if (d_->bmeta_h) cudaFreeHost(d_->bmeta_h);
+    if (d_->bemb_ev) cudaEventDestroy(d_->bemb_ev);
     if (d_->ds) cudaStreamDestroy(d_->ds);
     cudaSetDevice(cur);
 }
@@ -1062,9 +1376,71 @@ bool GlmDflash::ensure_slots(int n_slots, std::string& err) {
         sl.dyn_d_owned = true;
         sl.kv_pos_h.assign((size_t) m.ring, -1);
     }
+    double batch_mb = 0.0;
+    if (m.bbuf == nullptr && n_slots > 1) {
+        const int max_g = std::min(n_slots, 8);
+        const size_t max_B = (size_t) max_g * B;
+        const size_t max_n = (size_t) max_g * (B > 0 ? B - 1 : 0);
+        const size_t qd = (size_t) m.n_head * kHeadDim, kvd = (size_t) m.n_kv * kHeadDim, f4 = sizeof(float);
+        const auto al = [](size_t b) { return (b + 255) & ~size_t(255); };
+        const size_t need =
+            4 * al(max_B * (size_t) m.E * f4) + al(max_B * (size_t) m.cdyn * f4) + al(max_B * qd * f4) +
+            2 * al(max_B * kvd * f4) + al(max_B * qd * f4) + 3 * al(max_B * (size_t) m.n_ff * f4) +
+            al(max_n * (size_t) m.V * f4) + al(max_n * (size_t) m.rank * f4) +
+            al(max_B * m.q8(std::max(m.E, (int) qd))) + al(max_B * m.q8((int) qd)) +
+            al(max_B * m.q8(m.n_ff)) + al(max_n * (size_t) m.top_k * f4) + al(max_n * (size_t) m.top_k * sizeof(int)) +
+            al(max_n * kTopKSlices * (size_t) m.top_k * f4) + al(max_n * kTopKSlices * (size_t) m.top_k * sizeof(int)) +
+            al(max_n * sizeof(int)) + al(max_n * f4) +
+            al((size_t) max_g * kAttnSplits * (size_t) m.n_kv * kAttnQ * kAttnPart * f4) +
+            al((size_t) max_g * sizeof(BatchSlotMeta));
+        if (!ck(cudaMalloc(&m.bbuf, need), "multi-slot batch buffers", err)) {
+            cudaSetDevice(cur);
+            return false;
+        }
+        m.bbuf_bytes = need;
+        m.bmax_g = max_g;
+        uint8_t* p = (uint8_t*) m.bbuf;
+        const auto tf = [&](size_t cnt) { float* r = (float*) p; p += al(cnt * f4); return r; };
+        const auto tb = [&](size_t bytes) { void* r = p; p += al(bytes); return r; };
+        m.bh = tf(max_B * (size_t) m.E);
+        m.bx = tf(max_B * (size_t) m.E);
+        m.bxc = tf(max_B * (size_t) m.E);
+        m.bo = tf(max_B * (size_t) m.E);
+        m.bcbuf = tf(max_B * (size_t) m.cdyn);
+        m.bq = tf(max_B * qd);
+        m.bkb = tf(max_B * kvd);
+        m.bvb = tf(max_B * kvd);
+        m.ba = tf(max_B * qd);
+        m.bgt = tf(max_B * (size_t) m.n_ff);
+        m.bup = tf(max_B * (size_t) m.n_ff);
+        m.bact = tf(max_B * (size_t) m.n_ff);
+        m.blogits = tf(max_n * (size_t) m.V);
+        m.bsg = tf(max_n * (size_t) m.rank);
+        m.bxq = tb(max_B * m.q8(std::max(m.E, (int) qd)));
+        m.baq = tb(max_B * m.q8((int) qd));
+        m.bactq = tb(max_B * m.q8(m.n_ff));
+        m.bsel_lg = tf(max_n * (size_t) m.top_k);
+        m.bsel_id = (int*) tb(max_n * (size_t) m.top_k * sizeof(int));
+        m.bpart_lg = tf(max_n * kTopKSlices * (size_t) m.top_k);
+        m.bpart_id = (int*) tb(max_n * kTopKSlices * (size_t) m.top_k * sizeof(int));
+        m.btok = (int*) tb(max_n * sizeof(int));
+        m.bconf = tf(max_n);
+        m.battn_part = tf((size_t) max_g * kAttnSplits * (size_t) m.n_kv * kAttnQ * kAttnPart);
+        m.bmeta_d = (BatchSlotMeta*) tb((size_t) max_g * sizeof(BatchSlotMeta));
+        if ((size_t) (p - (uint8_t*) m.bbuf) > need ||
+            !ck(cudaHostAlloc((void**) &m.bemb_h, max_B * (size_t) m.E * f4, cudaHostAllocPortable), "batch emb_h", err) ||
+            !ck(cudaHostAlloc((void**) &m.btok_h, max_n * sizeof(int), cudaHostAllocPortable), "batch tok_h", err) ||
+            !ck(cudaHostAlloc((void**) &m.bconf_h, max_n * f4, cudaHostAllocPortable), "batch conf_h", err) ||
+            !ck(cudaHostAlloc((void**) &m.bmeta_h, (size_t) max_g * sizeof(BatchSlotMeta), cudaHostAllocPortable), "batch meta_h", err) ||
+            !ck(cudaEventCreateWithFlags(&m.bemb_ev, cudaEventDisableTiming), "batch emb_ev", err)) {
+            cudaSetDevice(cur);
+            return false;
+        }
+        batch_mb = (double) need / 1048576.0;
+    }
     cudaSetDevice(cur);
-    std::fprintf(stderr, "glm dflash: allocated %d multi-slot KV rings (%.0f MB extra on CUDA%d)\n",
-                 n_slots, (double) (n_slots - old_n) * (2.0 * kv_bytes + pos_bytes) / 1048576.0, m.dev);
+    std::fprintf(stderr, "glm dflash: allocated %d multi-slot KV rings (%.0f MB rings + %.0f MB batch on CUDA%d)\n",
+                 n_slots, (double) (n_slots - old_n) * (2.0 * kv_bytes + pos_bytes) / 1048576.0, batch_mb, m.dev);
     return true;
 }
 
@@ -2109,6 +2485,189 @@ bool GlmDflash::draft_collect(std::vector<int32_t>& out, std::string& err, bool 
         cum *= m.conf_h[i];
         if (i >= n_min && ((m.pend_p_min > 0.0f && m.conf_h[i] < m.pend_p_min) || (p_cum > 0.0f && cum < p_cum))) break;
         out.push_back(m.tok_h[i]);
+    }
+    return true;
+}
+
+bool GlmDflash::draft_batch(const int* slots, const int32_t* anchors, const int64_t* n_pasts, const int* nd,
+                            int n_conv, float p_min, const WSlot& head, const uint8_t* emb, int emb_type, int stride,
+                            int32_t* out, cudaStream_t s, std::string& err) {
+    Impl& m = *d_;
+    for (int i = 0; i < n_conv * stride; ++i) out[i] = -1;
+    if (n_conv <= 0) return true;
+    const int B = m.block, n = B - 1, E = m.E, qd = m.n_head * kHeadDim, kvd = m.n_kv * kHeadDim, cd = m.cdyn;
+    bool can_batch = n_conv >= 2 && n_conv <= m.bmax_g && m.bbuf != nullptr && m.hs.lo == nullptr &&
+                     dflash_fused_on() && !dflash_dump_on() && B >= 2 && (E % 256 == 0) &&
+                     (m.n_ff % 256 == 0) && ((m.n_head / m.n_kv) * B <= kAttnQ);
+    int max_splits = 0;
+    if (can_batch) {
+        for (int c = 0; c < n_conv; ++c) {
+            const int sl = slots[c];
+            if (sl < 0 || sl >= (int) m.slots.size()) {
+                can_batch = false;
+                break;
+            }
+            const int64_t lo0 = std::max<int64_t>(0, n_pasts[c] - m.window + 1);
+            const int nk_max = (int) (n_pasts[c] - lo0) + B;
+            const int chunks = (nk_max + kAttnKeys - 1) / kAttnKeys;
+            const int per_split = (chunks + kAttnSplits - 1) / kAttnSplits * kAttnKeys;
+            const int splits = (nk_max + per_split - 1) / per_split;
+            if (splits > kAttnSplits) {
+                can_batch = false;
+                break;
+            }
+            max_splits = std::max(max_splits, splits);
+            const bool cur = sl == m.cur_slot;
+            m.bmeta_h[c] = BatchSlotMeta{
+                cur ? m.Kr : m.slots[(size_t) sl].Kr,
+                cur ? m.Vr : m.slots[(size_t) sl].Vr,
+                cur ? m.kv_pos : m.slots[(size_t) sl].kv_pos,
+                n_pasts[c],
+                per_split,
+                splits,
+                anchors[c],
+                0,
+            };
+        }
+    }
+    if (!can_batch) {
+        const int saved = m.cur_slot;
+        std::vector<int32_t> tmp;
+        for (int c = 0; c < n_conv; ++c) {
+            if (nd[c] <= 0) continue;
+            select_slot(slots[c]);
+            if (!draft_start(anchors[c], n_pasts[c], n, p_min, head, emb, emb_type, s, err)) {
+                select_slot(saved);
+                return false;
+            }
+            tmp.clear();
+            if (!draft_collect(tmp, err, true)) {
+                select_slot(saved);
+                return false;
+            }
+            const int take = std::min({(int) tmp.size(), nd[c], stride});
+            for (int j = 0; j < take; ++j) out[(size_t) c * stride + (size_t) j] = tmp[(size_t) j];
+        }
+        select_slot(saved);
+        return true;
+    }
+    cudaSetDevice(m.dev);
+    if (m.inj_pending && m.is != nullptr) {
+        cudaStreamSynchronize(m.is);
+        m.inj_pending = false;
+    }
+    const ggml_type_traits* tt = ggml_get_type_traits((ggml_type) emb_type);
+    if (tt == nullptr || tt->to_float == nullptr || emb == nullptr) {
+        err = "glm dflash: no embedding dequantizer";
+        return false;
+    }
+    const size_t row_b = ggml_row_size((ggml_type) emb_type, E);
+    if (m.mask_row.empty()) {
+        m.mask_row.resize((size_t) E);
+        tt->to_float(emb + (size_t) m.mask_tok * row_b, m.mask_row.data(), E);
+    }
+    cudaEventSynchronize(m.bemb_ev);
+    for (int c = 0; c < n_conv; ++c) {
+        float* dst = m.bemb_h + (size_t) c * B * E;
+        tt->to_float(emb + (size_t) anchors[c] * row_b, dst, E);
+        for (int t = 1; t < B; ++t) std::memcpy(dst + (size_t) t * E, m.mask_row.data(), (size_t) E * sizeof(float));
+    }
+    const int TB = n_conv * B, TN = n_conv * n;
+    cudaMemcpyAsync(m.bh, m.bemb_h, (size_t) TB * E * sizeof(float), cudaMemcpyHostToDevice, s);
+    cudaMemcpyAsync(m.bmeta_d, m.bmeta_h, (size_t) n_conv * sizeof(BatchSlotMeta), cudaMemcpyHostToDevice, s);
+    cudaEventRecord(m.bemb_ev, s);
+
+    const auto job = [](const Impl::Mat& w, const void* xq, const float* x, float* y) {
+        gf::MvJob j{w.w, xq, xf_for(w.type, x), y, nullptr, 1.0f, w.type, w.n_in, w.n_out};
+        j.approx = true;
+        return j;
+    };
+    const auto cols = [&](gf::MvJob j, int nc, size_t xs, size_t ys) {
+        j.ncol = nc;
+        j.xq_cstride = (int64_t) xs;
+        if (j.xf) j.xf_cstride = j.n_in;
+        j.y_cstride = (int64_t) ys;
+        return j;
+    };
+    const float scale = 1.0f / std::sqrt((float) kHeadDim);
+    const size_t part_stride = (size_t) kAttnSplits * m.n_kv * kAttnQ * kAttnPart;
+    for (int il = 0; il < m.n_layer; ++il) {
+        const auto& Ly = m.L[(size_t) il];
+        rms_rows_q8_1_kernel<<<TB, 256, 0, s>>>(m.bh, E, Ly.attn_norm, m.eps, E, m.bx, E, (BlkQ8_1*) m.bxq);
+        gf::MvJob jc = cols(job(Ly.attn_conv, m.bxq, m.bx, m.bcbuf), TB, m.q8(E), cd);
+        if (!gf::mv_wide(&jc, 1, s)) { err = "glm dflash: attn conv proj (batch)"; return false; }
+        const bool need_qkv_xf = xf_for(Ly.q.type, m.bxc) != nullptr || xf_for(Ly.k.type, m.bxc) != nullptr ||
+                                 xf_for(Ly.v.type, m.bxc) != nullptr;
+        conv_q8_1_batch_kernel<<<dim3(E / 256, TB), 256, 0, s>>>(
+            m.bx, m.bcbuf, cd, Ly.attn_base, E, m.taps, m.group, B, need_qkv_xf ? m.bxc : nullptr, (BlkQ8_1*) m.bxq);
+        gf::MvJob j3[3] = {cols(job(Ly.q, m.bxq, m.bxc, m.bq), TB, m.q8(E), qd),
+                           cols(job(Ly.k, m.bxq, m.bxc, m.bkb), TB, m.q8(E), kvd),
+                           cols(job(Ly.v, m.bxq, m.bxc, m.bvb), TB, m.q8(E), kvd)};
+        if (!gf::mv_wide(j3, 3, s)) { err = "glm dflash: q / k / v (batch)"; return false; }
+        qk_norm_rope_batch_kernel<<<dim3(m.n_head + m.n_kv, TB), kHeadDim / 2, 0, s>>>(
+            m.bq, m.n_head, Ly.q_norm, m.bkb, m.n_kv, Ly.k_norm, m.eps, B, m.rope_base, m.bmeta_d);
+        const size_t lay = (size_t) il * m.ring * kvd;
+        attn_split_batch_kernel<<<dim3(m.n_kv, max_splits, n_conv), 256, 0, s>>>(
+            m.bq, (size_t) B * qd, m.bkb, (size_t) B * kvd, m.bvb, lay, B, m.n_head, m.n_kv, m.ring, m.window, scale,
+            m.battn_part, part_stride, m.bmeta_d);
+        const bool need_o_xf = xf_for(Ly.o.type, m.ba) != nullptr;
+        attn_merge_batch_kernel<<<dim3(m.n_head, TB), kHeadDim, 0, s>>>(
+            m.battn_part, part_stride, B, m.n_head, m.n_kv, need_o_xf ? m.ba : nullptr, (BlkQ8_1*) m.baq, m.bmeta_d);
+        gf::MvJob jo = cols(job(Ly.o, m.baq, m.ba, m.bo), TB, m.q8(qd), E);
+        if (!gf::mv_wide(&jo, 1, s)) { err = "glm dflash: attn output (batch)"; return false; }
+        conv_add_batch_kernel<<<dim3(E / 256, TB), 256, 0, s>>>(
+            m.bo, m.bcbuf, cd, Ly.attn_base, E, m.taps, m.group, B, m.bh);
+
+        rms_rows_q8_1_kernel<<<TB, 256, 0, s>>>(m.bh, E, Ly.ffn_norm, m.eps, E, m.bx, E, (BlkQ8_1*) m.bxq);
+        gf::MvJob jf = cols(job(Ly.ffn_conv, m.bxq, m.bx, m.bcbuf), TB, m.q8(E), cd);
+        if (!gf::mv_wide(&jf, 1, s)) { err = "glm dflash: ffn conv proj (batch)"; return false; }
+        const bool need_gu_xf = xf_for(Ly.gate.type, m.bxc) != nullptr || xf_for(Ly.up.type, m.bxc) != nullptr;
+        conv_q8_1_batch_kernel<<<dim3(E / 256, TB), 256, 0, s>>>(
+            m.bx, m.bcbuf, cd, Ly.ffn_base, E, m.taps, m.group, B, need_gu_xf ? m.bxc : nullptr, (BlkQ8_1*) m.bxq);
+        gf::MvJob j2[2] = {cols(job(Ly.gate, m.bxq, m.bxc, m.bgt), TB, m.q8(E), m.n_ff),
+                           cols(job(Ly.up, m.bxq, m.bxc, m.bup), TB, m.q8(E), m.n_ff)};
+        if (!gf::mv_wide(j2, 2, s)) { err = "glm dflash: ffn gate / up (batch)"; return false; }
+        const bool need_dn_xf = xf_for(Ly.down.type, m.bact) != nullptr;
+        silu_mul_q8_1_kernel<<<(TB * m.n_ff) / 256, 256, 0, s>>>(
+            m.bgt, m.bup, need_dn_xf ? m.bact : nullptr, (BlkQ8_1*) m.bactq);
+        gf::MvJob jd = cols(job(Ly.down, m.bactq, m.bact, m.bo), TB, m.q8(m.n_ff), E);
+        if (!gf::mv_wide(&jd, 1, s)) { err = "glm dflash: ffn down (batch)"; return false; }
+        conv_add_batch_kernel<<<dim3(E / 256, TB), 256, 0, s>>>(
+            m.bo, m.bcbuf, cd, Ly.ffn_base, E, m.taps, m.group, B, m.bh);
+    }
+
+    rms_rows_skip0_q8_1_batch_kernel<<<TN, 256, 0, s>>>(
+        m.bh, n, B, m.out_norm, m.eps, E, m.bx, (BlkQ8_1*) m.bxq);
+    gf::MvJob jh{head.q, m.bxq, m.bx, m.blogits, nullptr, 1.0f, head.type, E, m.V};
+    if (head.type == 0) jh.w = head.f32;
+    jh.ncol = TN;
+    jh.approx = true;
+    jh.xq_cstride = (int64_t) m.q8(E);
+    jh.xf_cstride = E;
+    jh.y_cstride = m.V;
+    gf::MvJob jg = cols(job(m.sel_hidden, m.bxq, m.bx, m.bsg), TN, m.q8(E), m.rank);
+    if (!gf::mv_wide(&jh, 1, s) || !gf::mv_wide(&jg, 1, s)) {
+        err = "glm dflash: the head / selector gate (batch, head type " + std::to_string(head.type) + ")";
+        return false;
+    }
+    const int slice = (m.V + kTopKSlices - 1) / kTopKSlices;
+    topk_part_kernel<<<dim3(kTopKSlices, TN), 256, (size_t) slice * sizeof(float), s>>>(
+        m.blogits, m.V, m.top_k, slice, m.bpart_id, m.bpart_lg, kTopKSlices, 0);
+    topk_merge_kernel<<<TN, 32, (size_t) kTopKSlices * m.top_k * (sizeof(float) + sizeof(int)), s>>>(
+        m.bpart_id, m.bpart_lg, m.top_k, m.bsel_id, m.bsel_lg);
+    walk_batch_kernel<<<n_conv, m.rank, 0, s>>>(
+        m.bsel_id, m.bsel_lg, m.bsg, m.top_k, m.rank, m.sel_prev, m.sel_next, m.sel_type, n, m.btok, m.bconf,
+        m.bmeta_d);
+    cudaMemcpyAsync(m.btok_h, m.btok, (size_t) TN * sizeof(int), cudaMemcpyDeviceToHost, s);
+    cudaMemcpyAsync(m.bconf_h, m.bconf, (size_t) TN * sizeof(float), cudaMemcpyDeviceToHost, s);
+    if (!ck(cudaStreamSynchronize(s), "draft batch", err)) return false;
+    for (int c = 0; c < n_conv; ++c) {
+        const int lim = std::min({n, nd[c], stride});
+        for (int j = 0; j < lim; ++j) {
+            const float cf = m.bconf_h[(size_t) c * n + (size_t) j];
+            if (p_min > 0.0f && cf < p_min) break;
+            out[(size_t) c * stride + (size_t) j] = m.btok_h[(size_t) c * n + (size_t) j];
+        }
     }
     return true;
 }

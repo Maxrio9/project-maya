@@ -46,6 +46,9 @@ constexpr int kMaxMvCols = 16;   // a verify window's tokens, a draft block's
 constexpr int kMaxMvJobs = 8;
 /// One launch for up to kMaxMvJobs independent GEMVs (they share nothing but the launch).
 bool mv(const MvJob* jobs, int n, cudaStream_t s);
+/// Approximate wide multi-column GEMV (1..64 columns) for batched drafting: dispatches Q4_K approx jobs to
+/// mvc_mma_q4_K<1/2/4/8> in one weight pass, EXL3 to exl3_jobs, and chunks remaining jobs by kMaxMvCols.
+bool mv_wide(const MvJob* jobs, int n, cudaStream_t s);
 /// The most activations mv_nt() takes at once (the rows of one batched decode step: one a conversation, or a
 /// conversation's verify window of several with MAYA_GLM_MULTI_MTP).
 constexpr int kMaxMvNt = 32;
