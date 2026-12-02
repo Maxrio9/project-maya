@@ -3073,9 +3073,8 @@ __global__ void __launch_bounds__(256) kda_rec_layers_kernel(const MAYA_GRID_CON
     kda_rec_block(r.q, r.k, r.v, r.g1, r.beta_raw, r.state, r.g2, r.norm_w, b.eps, (block_q8_1*) r.out, blockIdx.x);
 }
 
-// Multi-token fused KDA prep: processes n_tok consecutive tokens (1..8) in one launch,
-// reading conv_state and f_b/g_b weights ONCE instead of n_tok times (bit-identical math).
-__global__ void __launch_bounds__(128) kda_prep_win_kernel(const MAYA_GRID_CONSTANT KdaPrepArgs a, int n_tok) {
+// Multi-token fused KDA prep device helper: shared between kda_win and kda_win_multi.
+__device__ __forceinline__ void kda_prep_win_block(const KdaPrepArgs& a, int n_tok) {
     const int h = blockIdx.x, role = blockIdx.y;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int hd = a.head_dim;
@@ -3167,16 +3166,21 @@ __global__ void __launch_bounds__(128) kda_prep_win_kernel(const MAYA_GRID_CONST
     }
 }
 
-// Multi-token register-resident KDA recurrence: loads state Sh ONCE into reg[64], steps all n_tok
-// tokens purely in registers, and stores Sh ONCE at the end (bit-identical math, up to 4-8x less S traffic).
-__global__ void __launch_bounds__(256) kda_rec_win_kernel(const float* __restrict__ q, const float* __restrict__ k,
-                                                          const float* __restrict__ v, const float* __restrict__ g1,
-                                                          const float* __restrict__ beta_raw, float* __restrict__ state,
-                                                          const float* __restrict__ g2, const float* __restrict__ norm_w,
-                                                          float eps, int n_head, uint8_t* __restrict__ out_bytes,
-                                                          size_t out_stride_bytes, int n_tok) {
+__global__ void __launch_bounds__(128) kda_prep_win_kernel(const MAYA_GRID_CONSTANT KdaPrepArgs a, int n_tok) {
+    kda_prep_win_block(a, n_tok);
+}
+
+__global__ void __launch_bounds__(128) kda_prep_win_multi_kernel(const MAYA_GRID_CONSTANT KdaWinMulti b) {
+    const KdaWinSeq& sq = b.seq[blockIdx.z];
+    kda_prep_win_block(sq.prep, sq.n_tok);
+}
+
+// Multi-token register-resident KDA recurrence device helper (shared between kda_win and kda_win_multi).
+__device__ __forceinline__ void kda_rec_win_block(
+    const float* q, const float* k, const float* v, const float* g1, const float* beta_raw, float* state,
+    const float* g2, const float* norm_w, float eps, int n_head, uint8_t* out_bytes, size_t out_stride_bytes,
+    int n_tok, int h) {
     constexpr int HD = 128;
-    const int h = blockIdx.x;
     const int t = threadIdx.x, j = t & (HD - 1), half = t >> 7, lane = t & 31;
     const size_t d_inner = (size_t) n_head * HD;
     __shared__ float sq[HD], sk[HD], sdec[HD], sdel[HD];
@@ -3241,13 +3245,28 @@ __global__ void __launch_bounds__(256) kda_rec_win_kernel(const float* __restric
     for (int ii = 0; ii < 64; ++ii) Sh[(half * 64 + ii) * HD + j] = reg[ii];
 }
 
+__global__ void __launch_bounds__(256) kda_rec_win_kernel(const float* __restrict__ q, const float* __restrict__ k,
+                                                          const float* __restrict__ v, const float* __restrict__ g1,
+                                                          const float* __restrict__ beta_raw, float* __restrict__ state,
+                                                          const float* __restrict__ g2, const float* __restrict__ norm_w,
+                                                          float eps, int n_head, uint8_t* __restrict__ out_bytes,
+                                                          size_t out_stride_bytes, int n_tok) {
+    kda_rec_win_block(q, k, v, g1, beta_raw, state, g2, norm_w, eps, n_head, out_bytes, out_stride_bytes, n_tok,
+                      blockIdx.x);
+}
+
+__global__ void __launch_bounds__(256) kda_rec_win_multi_kernel(const MAYA_GRID_CONSTANT KdaWinMulti b) {
+    const KdaWinSeq& sq = b.seq[blockIdx.y];
+    kda_rec_win_block(sq.prep.out[0], sq.prep.out[1], sq.prep.out[2], sq.prep.g1, sq.beta_raw, sq.state,
+                      sq.prep.g2, b.norm_w, b.eps, sq.prep.n_head, (uint8_t*) sq.out_q8_1, b.out_stride_bytes,
+                      sq.n_tok, blockIdx.x);
+}
+
 #if !defined(MAYA_USE_HIP)
-__global__ void __launch_bounds__(64) kda_rec_win_split_kernel(
-    const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
-    const float* __restrict__ g1, const float* __restrict__ beta_raw, float* __restrict__ state,
-    int n_head, float* __restrict__ o_tmp, float* __restrict__ sred_tmp, int n_tok) {
+__device__ __forceinline__ void kda_rec_win_split_block(
+    const float* q, const float* k, const float* v, const float* g1, const float* beta_raw, float* state,
+    int n_head, float* o_tmp, float* sred_tmp, int n_tok, int h, int cg) {
     constexpr int HD = 128;
-    const int h = blockIdx.x, cg = blockIdx.y;
     const int t = threadIdx.x, lane = t & 31, half = t >> 5, j = cg * 32 + lane;
     const size_t d_inner = (size_t) n_head * HD;
     __shared__ float sq[HD], sk[HD], sdec[HD];
@@ -3298,12 +3317,11 @@ __global__ void __launch_bounds__(64) kda_rec_win_split_kernel(
     for (int ii = 0; ii < 64; ++ii) Sh[(half * 64 + ii) * HD + j] = reg[ii];
 }
 
-__global__ void __launch_bounds__(128) kda_out_win_kernel(
-    const float* __restrict__ o_tmp, const float* __restrict__ sred_tmp, const float* __restrict__ g2,
-    const float* __restrict__ norm_w, float eps, int n_head, uint8_t* __restrict__ out_bytes,
-    size_t out_stride_bytes) {
+__device__ __forceinline__ void kda_out_win_block(
+    const float* o_tmp, const float* sred_tmp, const float* g2, const float* norm_w, float eps, int n_head,
+    uint8_t* out_bytes, size_t out_stride_bytes, int h, int tok) {
     constexpr int HD = 128;
-    const int h = blockIdx.x, tok = blockIdx.y, j = threadIdx.x, lane = j & 31;
+    const int j = threadIdx.x, lane = j & 31;
     const size_t d_inner = (size_t) n_head * HD;
     const size_t off = (size_t) tok * d_inner + (size_t) h * HD;
     const float* sr = sred_tmp + ((size_t) tok * n_head + h) * 4;
@@ -3312,6 +3330,42 @@ __global__ void __launch_bounds__(128) kda_out_win_kernel(
     const float gv = o_tmp[off + j] * inv * norm_w[j] * dsigmoid(g2[off + j]);
     auto* out_q8 = (block_q8_1*) (out_bytes + (size_t) tok * out_stride_bytes);
     q8_1_store_warp(gv, out_q8 + h * (HD / 32) + (j >> 5), lane);
+}
+
+__global__ void __launch_bounds__(64) kda_rec_win_split_kernel(
+    const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
+    const float* __restrict__ g1, const float* __restrict__ beta_raw, float* __restrict__ state,
+    int n_head, float* __restrict__ o_tmp, float* __restrict__ sred_tmp, int n_tok) {
+    kda_rec_win_split_block(q, k, v, g1, beta_raw, state, n_head, o_tmp, sred_tmp, n_tok, blockIdx.x, blockIdx.y);
+}
+
+__global__ void __launch_bounds__(128) kda_out_win_kernel(
+    const float* __restrict__ o_tmp, const float* __restrict__ sred_tmp, const float* __restrict__ g2,
+    const float* __restrict__ norm_w, float eps, int n_head, uint8_t* __restrict__ out_bytes,
+    size_t out_stride_bytes) {
+    kda_out_win_block(o_tmp, sred_tmp, g2, norm_w, eps, n_head, out_bytes, out_stride_bytes, blockIdx.x, blockIdx.y);
+}
+
+__global__ void __launch_bounds__(64) kda_rec_win_split_multi_kernel(
+    const MAYA_GRID_CONSTANT KdaWinMulti b, const float* __restrict__ scratch, size_t per_seq_f,
+    size_t o_off_f, size_t sr_off_f) {
+    const int si = blockIdx.z;
+    const KdaWinSeq& sq = b.seq[si];
+    float* o_tmp = const_cast<float*>(scratch + (size_t) si * per_seq_f + o_off_f);
+    float* sred_tmp = const_cast<float*>(scratch + (size_t) si * per_seq_f + sr_off_f);
+    kda_rec_win_split_block(sq.prep.out[0], sq.prep.out[1], sq.prep.out[2], sq.prep.g1, sq.beta_raw, sq.state,
+                            sq.prep.n_head, o_tmp, sred_tmp, sq.n_tok, blockIdx.x, blockIdx.y);
+}
+
+__global__ void __launch_bounds__(128) kda_out_win_multi_kernel(
+    const MAYA_GRID_CONSTANT KdaWinMulti b, const float* __restrict__ scratch, size_t per_seq_f,
+    size_t o_off_f, size_t sr_off_f) {
+    const int si = blockIdx.z, tok = blockIdx.y;
+    const KdaWinSeq& sq = b.seq[si];
+    if (tok >= sq.n_tok) return;
+    const float* base = scratch + (size_t) si * per_seq_f;
+    kda_out_win_block(base + o_off_f, base + sr_off_f, sq.prep.g2, b.norm_w, b.eps, sq.prep.n_head,
+                      (uint8_t*) sq.out_q8_1, b.out_stride_bytes, blockIdx.x, tok);
 }
 #endif
 
@@ -8227,6 +8281,78 @@ void kda_win(const KdaPrepArgs& a, const float* beta_raw, float* state, const fl
                                                     norm_w, eps, a.n_head, (uint8_t*) out_q8_1, out_stride_bytes, n_tok);
     }
     launch_check("kda_win");
+}
+
+void kda_win_multi(const KdaWinSeq* seqs, int n_seq, const float* norm_w, float eps, size_t out_stride_bytes,
+                   cudaStream_t s) {
+    static_assert(sizeof(KdaWinMulti) <= 4096, "KdaWinMulti must fit 4 KB constant param limit");
+    if (n_seq <= 0) return;
+    const int nh = seqs[0].prep.n_head, hd = seqs[0].prep.head_dim;
+    if (n_seq > kMaxMultiKda || hd != 128) {
+        std::fprintf(stderr, "glm_fast kda_win_multi: unsupported n_seq=%d head_dim=%d\n", n_seq, hd);
+        g_launch_errors.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    int max_ntok = 1;
+    for (int i = 0; i < n_seq; ++i) {
+        if (seqs[i].n_tok < 1 || seqs[i].n_tok > 8 || seqs[i].prep.n_head != nh || seqs[i].prep.head_dim != 128 ||
+            seqs[i].prep.d_conv > 5) {
+            std::fprintf(stderr, "glm_fast kda_win_multi: bad seq[%d] n_tok=%d d_conv=%d\n", i, seqs[i].n_tok,
+                         seqs[i].prep.d_conv);
+            g_launch_errors.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (seqs[i].n_tok > max_ntok) max_ntok = seqs[i].n_tok;
+    }
+    int dev = 0;
+    cudaGetDevice(&dev);
+    static float* multi_tmp[64] = {};
+    static size_t multi_tmp_cap[64] = {};
+    const size_t di = (size_t) nh * hd;
+    const size_t per_seq = (size_t) 6 * 8 * di + (size_t) 8 * nh * 4;
+    const size_t need = (size_t) n_seq * per_seq;
+    if (multi_tmp[dev] == nullptr || multi_tmp_cap[dev] < need) {
+        if (multi_tmp[dev] != nullptr) cudaFree(multi_tmp[dev]);
+        if (cudaMalloc(&multi_tmp[dev], need * sizeof(float)) != cudaSuccess) {
+            multi_tmp[dev] = nullptr;
+            multi_tmp_cap[dev] = 0;
+            g_launch_errors.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        multi_tmp_cap[dev] = need;
+    }
+    KdaWinMulti bm;
+    bm.norm_w = norm_w;
+    bm.eps = eps;
+    bm.out_stride_bytes = out_stride_bytes;
+    bm.n_seq = n_seq;
+    float* base = multi_tmp[dev];
+    for (int i = 0; i < n_seq; ++i) {
+        bm.seq[i] = seqs[i];
+        float* sb = base + (size_t) i * per_seq;
+        bm.seq[i].prep.out[0] = sb;
+        bm.seq[i].prep.out[1] = sb + 8 * di;
+        bm.seq[i].prep.out[2] = sb + 16 * di;
+        bm.seq[i].prep.g1 = sb + 24 * di;
+        bm.seq[i].prep.g2 = sb + 32 * di;
+    }
+    kda_prep_win_multi_kernel<<<dim3(nh, 11, n_seq), 128, 0, s>>>(bm);
+#if !defined(MAYA_USE_HIP)
+    static const bool kda_split = [] {
+        const char* v = getenv("MAYA_GLM_KDA_WIN_SPLIT");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    if (kda_split) {
+        const size_t o_off = (size_t) 40 * di;
+        const size_t sr_off = (size_t) 48 * di;
+        kda_rec_win_split_multi_kernel<<<dim3(nh, 4, n_seq), 64, 0, s>>>(bm, base, per_seq, o_off, sr_off);
+        kda_out_win_multi_kernel<<<dim3(nh, max_ntok, n_seq), 128, 0, s>>>(bm, base, per_seq, o_off, sr_off);
+    } else
+#endif
+    {
+        kda_rec_win_multi_kernel<<<dim3(nh, n_seq), 256, 0, s>>>(bm);
+    }
+    launch_check("kda_win_multi");
 }
 
 void kda_layers(const KdaPrepArgs* prep, const KdaRecArgs* rec, int n, float eps, cudaStream_t s) {

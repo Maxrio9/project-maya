@@ -33,6 +33,150 @@
 #include "maya/kernels/exl3.hpp"
 #include "maya/kernels/sampler.hpp"
 #include "maya/core/glm_req_knobs.hpp"
+#include <chrono>
+#include <mutex>
+
+namespace {
+enum {
+    kRpStart = 0,
+    kRpHc = 1,
+    kRpMixProj = 2,
+    kRpMixRec = 3,
+    kRpMixOut = 4,
+    kRpFfnHc = 5,
+    kRpMoeRoute = 6,
+    kRpMoeGpu = 7,
+    kRpMoeCpu = 8,
+    kRpN = 9
+};
+
+bool rows_prof_on() {
+    static const bool on = [] {
+        const char* v = getenv("MAYA_GLM_ROWS_PROF");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+struct RowsProf {
+    static constexpr int kMaxL = 64, kBuckets = 8;
+    struct Bucket {
+        int steps = 0, total_n = 0;
+        double host_ms = 0, post_ms = 0;
+        double hc = 0, kda_proj = 0, kda_rec = 0, kda_out = 0;
+        double dsa_proj = 0, dsa_prep = 0, dsa_attn = 0;
+        double ffn_hc = 0, moe_route = 0, moe_gpu = 0, moe_cpu = 0, dense_ffn = 0;
+    };
+    std::mutex mu;
+    Bucket b[kBuckets];
+    int total_steps = 0;
+    int dev_inited = -1;
+    cudaEvent_t ev[kMaxL * kRpN]{};
+    cudaEvent_t ev_post[2]{};
+    bool has_mark[kMaxL * kRpN]{};
+    bool is_recr[kMaxL]{};
+    bool is_moe[kMaxL]{};
+
+    ~RowsProf() { flush_unlocked("exit"); }
+
+    void ensure(int dev) {
+        if (dev_inited == dev) return;
+        cudaSetDevice(dev);
+        for (int i = 0; i < kMaxL * kRpN; ++i) cudaEventCreate(&ev[i]);
+        cudaEventCreate(&ev_post[0]);
+        cudaEventCreate(&ev_post[1]);
+        dev_inited = dev;
+    }
+
+    void reset_step(int l0, int l1) {
+        for (int il = l0; il < l1 && il < kMaxL; ++il) {
+            is_recr[il] = false;
+            is_moe[il] = false;
+            for (int ph = 0; ph < kRpN; ++ph) has_mark[il * kRpN + ph] = false;
+        }
+    }
+
+    void mark(int il, int ph, cudaStream_t s) {
+        if (!rows_prof_on() || il < 0 || il >= kMaxL) return;
+        cudaEventRecord(ev[il * kRpN + ph], s);
+        has_mark[il * kRpN + ph] = true;
+    }
+
+    void finish(int dev, int l0, int l1, int n, bool dup, double host_ms, cudaStream_t s) {
+        if (!rows_prof_on()) return;
+        cudaEventRecord(ev_post[1], s);
+        cudaStreamSynchronize(s);
+        std::lock_guard<std::mutex> lk(mu);
+        const int sz = n == 1 ? 0 : (n <= 4 ? 1 : (n <= 8 ? 2 : 3));
+        const int bi = (dup && n > 1 ? 4 : 0) + sz;
+        Bucket& bk = b[bi];
+        bk.steps++;
+        bk.total_n += n;
+        bk.host_ms += host_ms;
+        float dt = 0;
+        auto el = [&](int il, int a, int c) -> double {
+            if (!has_mark[il * kRpN + a] || !has_mark[il * kRpN + c]) return 0.0;
+            float ms = 0;
+            return cudaEventElapsedTime(&ms, ev[il * kRpN + a], ev[il * kRpN + c]) == cudaSuccess ? (double) ms : 0.0;
+        };
+        for (int il = l0; il < l1 && il < kMaxL; ++il) {
+            bk.hc += el(il, kRpStart, kRpHc);
+            if (is_recr[il]) {
+                bk.kda_proj += el(il, kRpHc, kRpMixProj);
+                bk.kda_rec += el(il, kRpMixProj, kRpMixRec);
+                bk.kda_out += el(il, kRpMixRec, kRpMixOut);
+            } else {
+                bk.dsa_proj += el(il, kRpHc, kRpMixProj);
+                bk.dsa_prep += el(il, kRpMixProj, kRpMixRec);
+                bk.dsa_attn += el(il, kRpMixRec, kRpMixOut);
+            }
+            bk.ffn_hc += el(il, kRpMixOut, kRpFfnHc);
+            if (is_moe[il]) {
+                if (has_mark[il * kRpN + kRpMoeRoute]) {
+                    bk.moe_route += el(il, kRpFfnHc, kRpMoeRoute);
+                    bk.moe_gpu += el(il, kRpMoeRoute, kRpMoeGpu);
+                    bk.moe_cpu += el(il, kRpMoeGpu, kRpMoeCpu);
+                } else {
+                    bk.moe_gpu += el(il, kRpFfnHc, kRpMoeCpu);
+                }
+            } else {
+                bk.dense_ffn += el(il, kRpFfnHc, kRpMoeCpu);
+            }
+        }
+        if (cudaEventElapsedTime(&dt, ev_post[0], ev_post[1]) == cudaSuccess) bk.post_ms += dt;
+        total_steps++;
+        if (total_steps % 100 == 0) flush_unlocked("periodic");
+    }
+
+    void flush_unlocked(const char* tag) {
+        static const char* names[kBuckets] = {"ind_n1", "ind_n2..4", "ind_n5..8", "ind_n9+",
+                                              "dup_n1", "dup_n2..4", "dup_n5..8", "dup_n9+"};
+        bool any = false;
+        for (int i = 0; i < kBuckets; ++i) if (b[i].steps > 0) any = true;
+        if (!any) return;
+        std::fprintf(stderr, "glm rows_prof (%s, steps=%d):\n", tag, total_steps);
+        for (int i = 0; i < kBuckets; ++i) {
+            const Bucket& x = b[i];
+            if (x.steps == 0) continue;
+            const double d = (double) x.steps;
+            const double gpu = (x.hc + x.kda_proj + x.kda_rec + x.kda_out + x.dsa_proj + x.dsa_prep + x.dsa_attn +
+                                x.ffn_hc + x.moe_route + x.moe_gpu + x.moe_cpu + x.dense_ffn + x.post_ms) / d;
+            std::fprintf(stderr,
+                "  %-9s steps=%4d avg_n=%.2f | gpu=%.2fms host=%.2fms | hc=%.2f kda(p=%.2f r=%.2f o=%.2f) "
+                "dsa(p=%.2f pr=%.2f a=%.2f) fhc=%.2f moe(rt=%.2f gpu=%.2f cpu=%.2f) dns=%.2f post=%.2f\n",
+                names[i], x.steps, (double) x.total_n / d, gpu, x.host_ms / d, x.hc / d,
+                x.kda_proj / d, x.kda_rec / d, x.kda_out / d, x.dsa_proj / d, x.dsa_prep / d, x.dsa_attn / d,
+                x.ffn_hc / d, x.moe_route / d, x.moe_gpu / d, x.moe_cpu / d, x.dense_ffn / d, x.post_ms / d);
+        }
+    }
+};
+
+RowsProf& rows_prof() {
+    static RowsProf p;
+    return p;
+}
+}  // namespace
+
 
 #include "ggml.h"
 
@@ -50,6 +194,13 @@ using glmrows::up256;
 using glmrows::row_at;
 using glmrows::rowq_at;
 using glmrows::image_row_in;
+bool kda_win_multi_on() {   // MAYA_GLM_ROWS_KDA_WIN_MULTI=0 disables fused multi-sequence window KDA
+    static const bool on = [] {
+        const char* v = getenv("MAYA_GLM_ROWS_KDA_WIN_MULTI");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
 bool rows_batch_on() {   // MAYA_GLM_ROWS_BATCH=1 (off by default)
     static const bool on = [] {
         const char* v = getenv("MAYA_GLM_ROWS_BATCH");
@@ -317,7 +468,17 @@ bool Glm5Model::rows_layers(RowSeq* rw, int n, std::string& err, float* df_cap) 
     // --ablate: each row's writes by its own conversation's setting (the runs of rows that project, a launch a run)
     int abl_seqs[gf::kMaxMvNt];
     for (int i = 0; i < n && i < gf::kMaxMvNt; ++i) abl_seqs[i] = rw[i].seq;
+    const auto rp_t0 = rows_prof_on() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (rows_prof_on()) {
+        rows_prof().ensure(dev_);
+        rows_prof().reset_step(l0_, l1_);
+    }
     for (int il = l0_; il < l1_; ++il) {
+        if (rows_prof_on()) {
+            rows_prof().is_recr[il] = F->L[(size_t) il].recr;
+            rows_prof().is_moe[il] = F->L[(size_t) il].moe;
+            rows_prof().mark(il, kRpStart, s);
+        }
         const auto& Ly = F->L[(size_t) il];
         gf::HcArgs h;
         h.norm_eps = g.norm_eps;
@@ -361,6 +522,7 @@ bool Glm5Model::rows_layers(RowSeq* rw, int n, std::string& err, float* df_cap) 
             dflash_capture_strided(il, rw[0].Rc, r_stride, n, df_cap, s);
         }
 
+        if (rows_prof_on()) rows_prof().mark(il, kRpHc, s);
         if (Ly.recr) {
             gf::MvJob j[6];
             j[0] = {Ly.q.q, S->xq, S->x, S->proj[0], nullptr, 1.0f, Ly.q.type, E, DI};
@@ -370,6 +532,7 @@ bool Glm5Model::rows_layers(RowSeq* rw, int n, std::string& err, float* df_cap) 
             j[4] = {Ly.g_a, nullptr, S->x, S->ga, nullptr, 1.0f, gf::kTypeBF16, E, g.kda_head_dim};
             j[5] = {Ly.beta, nullptr, S->x, S->beta, nullptr, 1.0f, gf::kTypeBF16, E, g.n_head};
             if (!mv(j, 6, "kda projections")) return false;
+            if (rows_prof_on()) rows_prof().mark(il, kRpMixProj, s);
             if (keep_in) {   // (MAYA_GLM_MULTI_MTP: the window rows' inputs, for the commit's replay)
                 gf::KdaGatherArgs ga;
                 ga.src[0] = S->proj[0];
@@ -390,50 +553,98 @@ bool Glm5Model::rows_layers(RowSeq* rw, int n, std::string& err, float* df_cap) 
                 }
                 gf::kda_gather(ga, s);
             }
-            gf::KdaPrepArgs kp[gf::kMaxMvNt];
-            gf::KdaRecArgs kr[gf::kMaxMvNt];
-            for (int i = 0; i < n; ++i) {
-                gf::KdaPrepArgs k;
-                for (int c = 0; c < 3; ++c) {
-                    k.proj[c] = rows(S->proj[c], DI, i);
-                    k.conv_w[c] = Ly.conv[c];
-                    k.out[c] = kda_batch ? rows(S->kconv[c], DI, i) : F->conv[c];
+            int run_off[gf::kMaxMultiKda], run_len[gf::kMaxMultiKda];
+            int n_seq = 0;
+            bool can_win_multi = batch && dup && kda_win_multi_on() && g.kda_head_dim == 128 && g.d_conv <= 5;
+            if (can_win_multi) {
+                for (int i = 0; i < n;) {
+                    if (n_seq >= gf::kMaxMultiKda) { can_win_multi = false; break; }
+                    int len = 1;
+                    while (i + len < n && rw[i + len].seq == rw[i].seq) ++len;
+                    for (int k = 0; k < i && can_win_multi; ++k)
+                        if (rw[k].seq == rw[i].seq) can_win_multi = false;
+                    if (len > 8) { can_win_multi = false; break; }
+                    run_off[n_seq] = i;
+                    run_len[n_seq] = len;
+                    ++n_seq;
+                    i += len;
                 }
-                k.conv_state = rw[i].state + (*rw[i].kda_conv)[(size_t) il];
-                k.fa = rows(S->fa, g.kda_head_dim, i);
-                k.ga = rows(S->ga, g.kda_head_dim, i);
-                k.f_b = Ly.f_b;
-                k.g_b = Ly.g_b;
-                k.dt_bias = Ly.dt_bias;
-                k.ssm_a = Ly.ssm_a;
-                k.lower_bound = g.kda_lb;
-                k.g1 = kda_batch ? rows(S->kg1, DI, i) : F->g1;
-                k.g2 = kda_batch ? rows(S->kg2, DI, i) : F->g2;
-                k.n_head = g.n_head;
-                k.head_dim = g.kda_head_dim;
-                k.d_conv = g.d_conv;
-                if (kda_batch) {   // (both kernels for all the rows below: kda_layers)
-                    kp[i] = k;
-                    kr[i].q = k.out[0];
-                    kr[i].k = k.out[1];
-                    kr[i].v = k.out[2];
-                    kr[i].g1 = k.g1;
-                    kr[i].beta_raw = rows(S->beta, g.n_head, i);
-                    kr[i].state = rw[i].state + (*rw[i].kda_S)[(size_t) il];
-                    kr[i].g2 = k.g2;
-                    kr[i].norm_w = Ly.ssm_norm;
-                    kr[i].out = rows_q(S->gated_q, DI, i);
-                    continue;
-                }
-                gf::kda_prep(k, s);
-                gf::kda_rec(F->conv[0], F->conv[1], F->conv[2], F->g1, rows(S->beta, g.n_head, i),
-                            rw[i].state + (*rw[i].kda_S)[(size_t) il], F->g2, Ly.ssm_norm, g.norm_eps, g.n_head,
-                            g.kda_head_dim, rows_q(S->gated_q, DI, i), s);
             }
-            for (int i0 = 0; kda_batch && i0 < n; i0 += gf::kKdaLayers)
-                gf::kda_layers(kp + i0, kr + i0, std::min(gf::kKdaLayers, n - i0), g.norm_eps, s);
+            if (can_win_multi && n_seq > 0) {
+                gf::KdaWinSeq seqs[gf::kMaxMultiKda];
+                for (int si = 0; si < n_seq; ++si) {
+                    const int off = run_off[si];
+                    gf::KdaWinSeq& wq = seqs[si];
+                    for (int c = 0; c < 3; ++c) {
+                        wq.prep.proj[c] = rows(S->proj[c], DI, off);
+                        wq.prep.conv_w[c] = Ly.conv[c];
+                    }
+                    wq.prep.conv_state = rw[off].state + (*rw[off].kda_conv)[(size_t) il];
+                    wq.prep.fa = rows(S->fa, g.kda_head_dim, off);
+                    wq.prep.ga = rows(S->ga, g.kda_head_dim, off);
+                    wq.prep.f_b = Ly.f_b;
+                    wq.prep.g_b = Ly.g_b;
+                    wq.prep.dt_bias = Ly.dt_bias;
+                    wq.prep.ssm_a = Ly.ssm_a;
+                    wq.prep.lower_bound = g.kda_lb;
+                    wq.prep.n_head = g.n_head;
+                    wq.prep.head_dim = g.kda_head_dim;
+                    wq.prep.d_conv = g.d_conv;
+                    wq.beta_raw = rows(S->beta, g.n_head, off);
+                    wq.state = rw[off].state + (*rw[off].kda_S)[(size_t) il];
+                    wq.out_q8_1 = rows_q(S->gated_q, DI, off);
+                    wq.n_tok = run_len[si];
+                }
+                const size_t q8_stride = (size_t) (DI / 32) * glmrows::kQ8;
+                gf::kda_win_multi(seqs, n_seq, Ly.ssm_norm, g.norm_eps, q8_stride, s);
+            } else {
+                gf::KdaPrepArgs kp[gf::kMaxMvNt];
+                gf::KdaRecArgs kr[gf::kMaxMvNt];
+                for (int i = 0; i < n; ++i) {
+                    gf::KdaPrepArgs k;
+                    for (int c = 0; c < 3; ++c) {
+                        k.proj[c] = rows(S->proj[c], DI, i);
+                        k.conv_w[c] = Ly.conv[c];
+                        k.out[c] = kda_batch ? rows(S->kconv[c], DI, i) : F->conv[c];
+                    }
+                    k.conv_state = rw[i].state + (*rw[i].kda_conv)[(size_t) il];
+                    k.fa = rows(S->fa, g.kda_head_dim, i);
+                    k.ga = rows(S->ga, g.kda_head_dim, i);
+                    k.f_b = Ly.f_b;
+                    k.g_b = Ly.g_b;
+                    k.dt_bias = Ly.dt_bias;
+                    k.ssm_a = Ly.ssm_a;
+                    k.lower_bound = g.kda_lb;
+                    k.g1 = kda_batch ? rows(S->kg1, DI, i) : F->g1;
+                    k.g2 = kda_batch ? rows(S->kg2, DI, i) : F->g2;
+                    k.n_head = g.n_head;
+                    k.head_dim = g.kda_head_dim;
+                    k.d_conv = g.d_conv;
+                    if (kda_batch) {   // (both kernels for all the rows below: kda_layers)
+                        kp[i] = k;
+                        kr[i].q = k.out[0];
+                        kr[i].k = k.out[1];
+                        kr[i].v = k.out[2];
+                        kr[i].g1 = k.g1;
+                        kr[i].beta_raw = rows(S->beta, g.n_head, i);
+                        kr[i].state = rw[i].state + (*rw[i].kda_S)[(size_t) il];
+                        kr[i].g2 = k.g2;
+                        kr[i].norm_w = Ly.ssm_norm;
+                        kr[i].out = rows_q(S->gated_q, DI, i);
+                        continue;
+                    }
+                    gf::kda_prep(k, s);
+                    gf::kda_rec(F->conv[0], F->conv[1], F->conv[2], F->g1, rows(S->beta, g.n_head, i),
+                                rw[i].state + (*rw[i].kda_S)[(size_t) il], F->g2, Ly.ssm_norm, g.norm_eps, g.n_head,
+                                g.kda_head_dim, rows_q(S->gated_q, DI, i), s);
+                }
+                for (int i0 = 0; kda_batch && i0 < n; i0 += gf::kKdaLayers)
+                    gf::kda_layers(kp + i0, kr + i0, std::min(gf::kKdaLayers, n - i0), g.norm_eps, s);
+            }
+            if (rows_prof_on()) rows_prof().mark(il, kRpMixRec, s);
             gf::MvJob o = {Ly.out.q, S->gated_q, nullptr, S->mixer, nullptr, 1.0f, Ly.out.type, DI, E};
             if (!mv(&o, 1, "kda output")) return false;
+            if (rows_prof_on()) rows_prof().mark(il, kRpMixOut, s);
         } else {
             if (!rows_dsa(il, rw, n, err)) return false;
         }
@@ -450,6 +661,7 @@ bool Glm5Model::rows_layers(RowSeq* rw, int n, std::string& err, float* df_cap) 
         }
         if (batch) gf::hc_rows(hb, n, s);
 
+        if (rows_prof_on()) rows_prof().mark(il, kRpFfnHc, s);
         if (!Ly.moe) {
             gf::MvJob j[2];
             j[0] = {Ly.ffn_gate.q, S->xq, S->x, S->dg, nullptr, 1.0f, Ly.ffn_gate.type, E, g.n_ff_dense};
@@ -464,13 +676,19 @@ bool Glm5Model::rows_layers(RowSeq* rw, int n, std::string& err, float* df_cap) 
         } else {
             if (!rows_moe(il, rw, n, err)) return false;
         }
+        if (rows_prof_on()) rows_prof().mark(il, kRpMoeCpu, s);
     }
+    if (rows_prof_on()) cudaEventRecord(rows_prof().ev_post[0], s);
     // the last layer's write half, per row; the residual back at the arena's start (the token path's convention)
     ablate_runs(S->ffn, abl_seqs, n, s);
     for (int i = 0; i < n; ++i) {
         gf::hc_post(rows(S->ffn, E, i), rw[i].Rc, rows(S->post, 8, i), rows(S->comb, 16, i), E, rw[i].Ro, s);
         if (rw[i].Ro != rw[i].res)
             cudaMemcpyAsync(rw[i].res, rw[i].Ro, (size_t) g.hc * E * sizeof(float), cudaMemcpyDeviceToDevice, s);
+    }
+    if (rows_prof_on()) {
+        const double hms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rp_t0).count();
+        rows_prof().finish(dev_, l0_, l1_, n, dup, hms, s);
     }
     return true;
 }
@@ -500,6 +718,7 @@ bool Glm5Model::rows_dsa(int il, RowSeq* rw, int n, std::string& err) {
     j[3] = {Ly.idx_gate, nullptr, S->x, S->ig_raw, nullptr, 1.0f, gf::kTypeBF16, E, g.idx_key};
     j[4] = {Ly.idx_proj, nullptr, S->x, S->iw, nullptr, prescale, gf::kTypeBF16, E, g.idx_heads};
     if (!mv(j, 5, "dsa projections")) return false;
+    if (rows_prof_on()) rows_prof().mark(il, kRpMixProj, s);
     for (int i = 0; i < n; ++i) {
         gf::DsaPrepArgs d;
         d.qr_raw = rows(S->qr_raw, g.q_lora, i);
@@ -535,6 +754,7 @@ bool Glm5Model::rows_dsa(int il, RowSeq* rw, int n, std::string& err) {
                 : gf::MvJob{Ly.idx_q_b, nullptr, S->qr, S->iq, nullptr, 1.0f, gf::kTypeBF16, g.q_lora,
                             g.idx_heads * g.idx_key};
     if (!mv(j2, 2, "dsa q")) return false;
+    if (rows_prof_on()) rows_prof().mark(il, kRpMixRec, s);
     // MAYA_GLM_ROWS_ATTN: the attention of every row in one launch (each row's selection into its own buffers).  A
     // verify window's rows of one conversation (consecutive rows) on a streamed layer share its slot pool: one resolve
     // over all their selections then (a resolve never evicts a block it names), not one a row - a row's resolve could
@@ -649,6 +869,7 @@ bool Glm5Model::rows_dsa(int il, RowSeq* rw, int n, std::string& err) {
     gf::MvJob o = {Ly.out.q, S->attn_q, nullptr, S->mixer, nullptr, 1.0f, Ly.out.type, g.n_head * g.v_head,
                    E};
     if (!mv(&o, 1, "dsa output")) return false;
+    if (rows_prof_on()) rows_prof().mark(il, kRpMixOut, s);
     return true;
 }
 
@@ -877,6 +1098,7 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err, bool early_sh)
                 gf::moe_fetch_win(W.mfetch, W.mplan_ptr, n * 8, Ly.blob, s);
             }
         }
+        if (rows_prof_on()) rows_prof().mark(il, kRpMoeRoute, s);
     } else {
         if (early_sh) {
             gf::MvJob shj[2] = {
@@ -1029,6 +1251,7 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err, bool early_sh)
             return false;
         }
     }
+    if (rows_prof_on() && win_route) rows_prof().mark(il, kRpMoeGpu, s);
     // the CPU lane's answers last: the device's experts ran while the host computed the group's merged request
     if (lane && !empty && md.cpu_seq != nullptr) {
         if (n > gf::kMaxMvNt) {   // (rows_group keeps n at 8 or fewer; never leave the rows' CPU answers out quietly)

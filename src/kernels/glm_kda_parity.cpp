@@ -20,6 +20,8 @@
 // The positive comparison holds the f32 kernels to ref/glm.py's f64 loop at f32 tolerance, over two
 // geometries (the synthetic model's, and the real model's head_dim with fewer heads).
 #include "maya/kernels/glm_kda.hpp"
+#include "maya/kernels/glm_fast.hpp"
+#include <cstring>
 
 #include <cuda_runtime.h>
 
@@ -314,6 +316,112 @@ void test_case(int n_head, int head_dim, int T, float lower_bound, uint32_t seed
     require(max_abs(r_gated, w_gated) > 1e-2, "the output gate is invisible - enlarge g2");
 }
 
+void test_kda_win_multi() {
+    namespace gf = maya::kernels::glmf;
+    constexpr int NH = 4, HD = 128, DI = NH * HD, DC = 4;
+    constexpr float EPS = 1e-5f, LB = -5.0f;
+    const int n_seq = 4;
+    const int n_toks[4] = {1, 4, 8, 3};
+    std::mt19937 rng(99u);
+    std::normal_distribution<float> nd(0.0f, 0.4f);
+    std::uniform_real_distribution<float> ud(0.0f, 1.0f);
+    auto put_f = [&](const std::vector<float>& v) {
+        float* d = nullptr;
+        check(cudaMalloc(&d, v.size() * sizeof(float)), "malloc f");
+        check(cudaMemcpy(d, v.data(), v.size() * sizeof(float), cudaMemcpyHostToDevice), "H2D f");
+        return d;
+    };
+    auto put_bf = [&](const std::vector<float>& v) {
+        std::vector<uint16_t> b(v.size());
+        for (size_t i = 0; i < v.size(); ++i) {
+            uint32_t u; std::memcpy(&u, &v[i], 4);
+            b[i] = (uint16_t) (u >> 16);
+        }
+        uint16_t* d = nullptr;
+        check(cudaMalloc(&d, b.size() * sizeof(uint16_t)), "malloc bf");
+        check(cudaMemcpy(d, b.data(), b.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "H2D bf");
+        return d;
+    };
+    auto rvec = [&](size_t n) {
+        std::vector<float> v(n);
+        for (auto& x : v) x = nd(rng);
+        return v;
+    };
+    std::vector<float> cw0 = rvec(DI * DC), cw1 = rvec(DI * DC), cw2 = rvec(DI * DC);
+    std::vector<float> fb = rvec(DI * HD), gb = rvec(DI * HD), dtb = rvec(DI), ssma(NH), nw(HD);
+    for (int h = 0; h < NH; ++h) ssma[h] = -std::exp(0.2f + nd(rng) * 0.2f);
+    for (int j = 0; j < HD; ++j) nw[j] = 1.0f + nd(rng) * 0.05f;
+    float *d_cw0 = put_f(cw0), *d_cw1 = put_f(cw1), *d_cw2 = put_f(cw2);
+    uint16_t *d_fb = put_bf(fb), *d_gb = put_bf(gb);
+    float *d_dtb = put_f(dtb), *d_ssma = put_f(ssma), *d_nw = put_f(nw);
+    const size_t q8_stride = (size_t) (DI / 32) * 36;
+
+    std::vector<gf::KdaWinSeq> seqs(n_seq);
+    std::vector<float*> ref_cs(n_seq), ref_st(n_seq), got_cs(n_seq), got_st(n_seq);
+    std::vector<uint8_t*> ref_out(n_seq), got_out(n_seq);
+    float *t_c[3], *t_g1, *t_g2;
+    check(cudaMalloc(&t_c[0], DI * sizeof(float)), "t_c0");
+    check(cudaMalloc(&t_c[1], DI * sizeof(float)), "t_c1");
+    check(cudaMalloc(&t_c[2], DI * sizeof(float)), "t_c2");
+    check(cudaMalloc(&t_g1, DI * sizeof(float)), "t_g1");
+    check(cudaMalloc(&t_g2, DI * sizeof(float)), "t_g2");
+
+    for (int s = 0; s < n_seq; ++s) {
+        const int T = n_toks[s];
+        auto p0 = rvec(T * DI), p1 = rvec(T * DI), p2 = rvec(T * DI);
+        auto fa = rvec(T * HD), ga = rvec(T * HD);
+        std::vector<float> beta(T * NH);
+        for (auto& x : beta) x = ud(rng) * 2.0f - 1.0f;
+        auto cs0 = rvec(3 * DI * (DC - 1)), st0 = rvec((size_t) NH * HD * HD);
+        float *dp0 = put_f(p0), *dp1 = put_f(p1), *dp2 = put_f(p2), *dfa = put_f(fa), *dga = put_f(ga), *db = put_f(beta);
+        ref_cs[s] = put_f(cs0); got_cs[s] = put_f(cs0);
+        ref_st[s] = put_f(st0); got_st[s] = put_f(st0);
+        check(cudaMalloc(&ref_out[s], T * q8_stride), "ref_out");
+        check(cudaMalloc(&got_out[s], T * q8_stride), "got_out");
+        for (int tok = 0; tok < T; ++tok) {
+            gf::KdaPrepArgs pa;
+            pa.proj[0] = dp0 + tok * DI; pa.proj[1] = dp1 + tok * DI; pa.proj[2] = dp2 + tok * DI;
+            pa.conv_w[0] = d_cw0; pa.conv_w[1] = d_cw1; pa.conv_w[2] = d_cw2;
+            pa.conv_state = ref_cs[s];
+            pa.out[0] = t_c[0]; pa.out[1] = t_c[1]; pa.out[2] = t_c[2];
+            pa.fa = dfa + tok * HD; pa.ga = dga + tok * HD;
+            pa.f_b = d_fb; pa.g_b = d_gb; pa.dt_bias = d_dtb; pa.ssm_a = d_ssma; pa.lower_bound = LB;
+            pa.g1 = t_g1; pa.g2 = t_g2;
+            pa.n_head = NH; pa.head_dim = HD; pa.d_conv = DC;
+            gf::kda_prep(pa, nullptr);
+            gf::kda_rec(t_c[0], t_c[1], t_c[2], t_g1, db + tok * NH, ref_st[s], t_g2, d_nw, EPS, NH, HD,
+                        ref_out[s] + tok * q8_stride, nullptr);
+        }
+        seqs[s].prep.proj[0] = dp0; seqs[s].prep.proj[1] = dp1; seqs[s].prep.proj[2] = dp2;
+        seqs[s].prep.conv_w[0] = d_cw0; seqs[s].prep.conv_w[1] = d_cw1; seqs[s].prep.conv_w[2] = d_cw2;
+        seqs[s].prep.conv_state = got_cs[s];
+        seqs[s].prep.fa = dfa; seqs[s].prep.ga = dga;
+        seqs[s].prep.f_b = d_fb; seqs[s].prep.g_b = d_gb;
+        seqs[s].prep.dt_bias = d_dtb; seqs[s].prep.ssm_a = d_ssma; seqs[s].prep.lower_bound = LB;
+        seqs[s].prep.n_head = NH; seqs[s].prep.head_dim = HD; seqs[s].prep.d_conv = DC;
+        seqs[s].beta_raw = db;
+        seqs[s].state = got_st[s];
+        seqs[s].out_q8_1 = got_out[s];
+        seqs[s].n_tok = T;
+    }
+    gf::kda_win_multi(seqs.data(), n_seq, d_nw, EPS, q8_stride, nullptr);
+    check(cudaDeviceSynchronize(), "kda_win_multi sync");
+    for (int s = 0; s < n_seq; ++s) {
+        const int T = n_toks[s];
+        std::vector<uint8_t> ho_ref(T * q8_stride), ho_got(T * q8_stride);
+        check(cudaMemcpy(ho_ref.data(), ref_out[s], ho_ref.size(), cudaMemcpyDeviceToHost), "o_ref D2H");
+        check(cudaMemcpy(ho_got.data(), got_out[s], ho_got.size(), cudaMemcpyDeviceToHost), "o_got D2H");
+        require(ho_ref == ho_got, "kda_win_multi Q8_1 output differs from serial kda_prep+kda_rec");
+        std::vector<float> hs_ref((size_t) NH * HD * HD), hs_got((size_t) NH * HD * HD);
+        check(cudaMemcpy(hs_ref.data(), ref_st[s], hs_ref.size() * 4, cudaMemcpyDeviceToHost), "st_ref");
+        check(cudaMemcpy(hs_got.data(), got_st[s], hs_got.size() * 4, cudaMemcpyDeviceToHost), "st_got");
+        require(max_abs(hs_ref, hs_got) < 1e-6, "kda_win_multi state differs from serial");
+        std::vector<float> hc_ref(3 * DI * (DC - 1)), hc_got(3 * DI * (DC - 1));
+        check(cudaMemcpy(hc_ref.data(), ref_cs[s], hc_ref.size() * 4, cudaMemcpyDeviceToHost), "cs_ref");
+        check(cudaMemcpy(hc_got.data(), got_cs[s], hc_got.size() * 4, cudaMemcpyDeviceToHost), "cs_got");
+        require(max_abs(hc_ref, hc_got) == 0.0, "kda_win_multi conv state differs from serial");
+    }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -325,6 +433,7 @@ int main(int argc, char** argv) {
     test_case(4, 32, 8, -5.0f, 21u);    // the synthetic model's shape
     test_case(2, 128, 4, -5.0f, 22u);   // the real model's head_dim
     test_case(4, 32, 8, -2.0f, 23u);    // a milder lower bound
+    test_kda_win_multi();
     std::printf("glm_kda_parity: PASS\n");
     return 0;
 }

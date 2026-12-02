@@ -155,6 +155,24 @@ void kda_rec(const float* q, const float* k, const float* v, const float* g1, co
 /// Fused multi-token KDA prep + register-resident recurrence for n_tok consecutive window tokens (1..8, head_dim=128).
 void kda_win(const KdaPrepArgs& a, const float* beta_raw, float* state, const float* norm_w, float eps,
              void* out_q8_1, size_t out_stride_bytes, int n_tok, cudaStream_t s);
+/// Multi-sequence batched fused window KDA: each sequence advances n_tok <= 8 consecutive rows in its own state.
+constexpr int kMaxMultiKda = 16;
+struct KdaWinSeq {
+    KdaPrepArgs prep;
+    const float* beta_raw = nullptr;
+    float* state = nullptr;
+    void* out_q8_1 = nullptr;
+    int n_tok = 0;
+};
+struct KdaWinMulti {
+    KdaWinSeq seq[kMaxMultiKda];
+    const float* norm_w = nullptr;
+    float eps = 1e-5f;
+    size_t out_stride_bytes = 0;
+    int n_seq = 0;
+};
+void kda_win_multi(const KdaWinSeq* seqs, int n_seq, const float* norm_w, float eps, size_t out_stride_bytes,
+                   cudaStream_t s);
 /// kda_prep then kda_rec of one token through n <= kKdaLayers recurrent layers at once (two launches; each layer's
 /// arithmetic the one-layer kernels' bit for bit), the states only unless rec[i].out (a window commit's replay) - or of
 /// n rows' tokens through one layer (the batched rows, each row its own scratch and output; the same block
